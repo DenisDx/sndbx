@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import stat
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -300,6 +302,93 @@ class BackupManager:
         """Return the per-image chain metadata file path."""
         return job.backup_dir / f"{job.local_image_id}.chain.json"
 
+    def _adopt_published_generations(self, job: BackupJob) -> bool:
+        """Adopt helper generations whose archive and snapshot were published."""
+        pattern = f".{job.local_image_id}-*.generation.json"
+        changed = False
+        try:
+            journals = sorted(job.backup_dir.glob(pattern))
+        except OSError:
+            return False
+        for journal in journals:
+            try:
+                payload = json.loads(journal.read_text(encoding="utf-8"))
+                name = payload.get("archive")
+                archive_type = payload.get("archive_type")
+            except (OSError, json.JSONDecodeError, AttributeError):
+                continue
+            if (
+                not isinstance(name, str)
+                or archive_type not in {"full", "incremental"}
+                or Path(name).name != name
+            ):
+                continue
+            archive = job.backup_dir / name
+            try:
+                valid_archive = (
+                    not archive.is_symlink()
+                    and archive.is_file()
+                    and archive.stat().st_size > 0
+                )
+            except OSError:
+                valid_archive = False
+            if not valid_archive:
+                continue
+            if self._chain_contains(job, name):
+                continue
+            self._update_chain_metadata(job, archive, archive_type)
+            changed = True
+        return changed
+
+    def _chain_contains(self, job: BackupJob, archive_name: str) -> bool:
+        """Return whether the chain metadata already contains one archive."""
+        try:
+            payload = json.loads(self._chain_metadata_path(job).read_text(encoding="utf-8"))
+            archives = payload.get("archives", [])
+        except (OSError, json.JSONDecodeError, AttributeError):
+            return False
+        return isinstance(archives, list) and archive_name in archives
+
+    def _recover_pending_direct_generation(self, job: BackupJob) -> Optional[str]:
+        """Complete an interrupted direct archive/snapshot publication."""
+        pending_path = job.backup_dir / f".{job.local_image_id}.pending.json"
+        if not pending_path.exists():
+            return None
+        try:
+            payload = json.loads(pending_path.read_text(encoding="utf-8"))
+            name = payload["archive"]
+            archive_type = payload["archive_type"]
+            temp_name = payload["temp"]
+            work_name = payload["work_snapshot"]
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+            return "invalid pending backup generation"
+        names = (name, temp_name, work_name)
+        if any(
+            not isinstance(value, str) or Path(value).name != value
+            for value in names
+        ):
+            return "unsafe pending backup generation"
+        if archive_type not in {"full", "incremental"}:
+            return "invalid pending backup generation type"
+        final_path = job.backup_dir / str(name)
+        temp_path = job.backup_dir / str(temp_name)
+        work_snapshot = job.backup_dir / str(work_name)
+        snapshot_path = job.backup_dir / f"{job.local_image_id}.snar"
+        try:
+            if temp_path.exists() and not final_path.exists():
+                temp_path.replace(final_path)
+            if work_snapshot.exists():
+                work_snapshot.replace(snapshot_path)
+            if not final_path.is_file() or final_path.stat().st_size <= 0:
+                return "pending generation is missing its archive"
+            if not snapshot_path.is_file():
+                return "pending generation is missing its snapshot"
+            self._update_chain_metadata(job, final_path, archive_type)
+            pending_path.unlink()
+        except OSError as error:
+            return f"could not recover pending generation: {error}"
+        return None
+
     def _update_chain_metadata(
         self,
         job: BackupJob,
@@ -313,6 +402,7 @@ class BackupManager:
             "local_image_id": job.local_image_id,
             "last_full": None,
             "last_incremental": None,
+            "archives": [],
         }
         if metadata_path.exists():
             try:
@@ -324,11 +414,19 @@ class BackupManager:
                 "archive": archive_path.name,
                 "timestamp": timestamp,
             }
+            payload["last_incremental"] = None
+            payload["archives"] = [archive_path.name]
         else:
             payload["last_incremental"] = {
                 "archive": archive_path.name,
                 "timestamp": timestamp,
             }
+            archives = payload.get("archives")
+            if not isinstance(archives, list):
+                archives = [archive_path.name]
+            else:
+                archives.append(archive_path.name)
+            payload["archives"] = archives
         tmp = metadata_path.with_name(metadata_path.name + ".tmp")
         try:
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -346,7 +444,12 @@ class BackupManager:
         if configured:
             if not is_safe_local_image_id(configured):
                 return None
-            if (self.images_dir / configured).is_dir():
+            configured_path = self.images_dir / configured
+            if (
+                configured_path.is_dir()
+                and not configured_path.is_symlink()
+                and configured_path.resolve().parent == self.images_dir.resolve()
+            ):
                 return configured
 
         image_ref = str(sandbox_cfg.get("image", "")).strip()
@@ -378,6 +481,7 @@ class BackupManager:
         local_image_id: str,
         archive_type: str,
         archive_basename: str,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Optional[str]:
         """Run the pre-authorized helper that archives guest-owned files as root."""
         if not self.backup_helper_path:
@@ -391,26 +495,60 @@ class BackupManager:
             archive_basename,
         ]
         try:
-            completed = subprocess.run(
+            process = subprocess.Popen(
                 command,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=120,
-                check=False,
+                start_new_session=True,
             )
+            started = time.monotonic()
+            while process.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    self._terminate_process(process)
+                    process.communicate()
+                    return "root backup helper cancelled"
+                if time.monotonic() - started >= 3600:
+                    self._terminate_process(process)
+                    process.communicate()
+                    return "root backup helper timed out"
+                time.sleep(0.01)
+            stdout, stderr = process.communicate()
         except OSError as error:
             return f"could not start root backup helper: {error}"
-        except subprocess.TimeoutExpired:
-            return "root backup helper timed out"
-        if completed.returncode == 0:
+        if process.returncode == 0:
             return None
-        detail = (completed.stderr or completed.stdout or "").strip()
+        detail = (stderr or stdout or "").strip()
         return (
-            f"root backup helper failed: {detail or f'exit code {completed.returncode}'}. "
+            f"root backup helper failed: {detail or f'exit code {process.returncode}'}. "
             "Install or update it with ./install_backup_acl_helper.sh <service-user>"
         )
 
-    def run_backup(self, sandbox_id: str, *, now: Optional[datetime] = None) -> BackupResult:
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen) -> None:
+        """Terminate a child, escalating once after a bounded wait."""
+        if process.poll() is not None:
+            return
+        try:
+            os.killpg(process.pid, 15)
+        except (ProcessLookupError, PermissionError):
+            process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, 9)
+            except (ProcessLookupError, PermissionError):
+                process.kill()
+            process.wait(timeout=5)
+
+    def run_backup(
+        self,
+        sandbox_id: str,
+        *,
+        now: Optional[datetime] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> BackupResult:
         """Create one backup archive synchronously for a sandbox.
 
         input: sandbox_id and optional override `now` for tests
@@ -452,6 +590,21 @@ class BackupManager:
                 message=f"could not create backup dir: {error}",
             )
 
+        if not self.backup_helper_path:
+            recovery_error = self._recover_pending_direct_generation(job)
+            if recovery_error is not None:
+                return BackupResult(
+                    archive_type="",
+                    archive_path=Path(),
+                    snapshot_path=Path(),
+                    size_bytes=0,
+                    duration_seconds=0.0,
+                    success=False,
+                    message=recovery_error,
+                )
+        else:
+            self._adopt_published_generations(job)
+
         snapshot_path = (
             self.backup_state_root / job.local_image_id / f"{job.local_image_id}.snar"
             if self.backup_helper_path
@@ -477,6 +630,7 @@ class BackupManager:
                 job.local_image_id,
                 archive_type,
                 archive_basename,
+                cancel_event,
             )
             duration = time.monotonic() - started
             size = 0
@@ -500,6 +654,7 @@ class BackupManager:
                     success=False,
                     message=helper_error,
                 )
+            self._adopt_published_generations(job)
             self._update_chain_metadata(job, final_path, archive_type)
             return BackupResult(
                 archive_type=archive_type,
@@ -561,34 +716,38 @@ class BackupManager:
 
         started = time.monotonic()
         try:
-            completed = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=3600,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            if temp_path.exists():
+            timed_out = False
+            cancelled = False
+            if cancel_event is None:
                 try:
-                    temp_path.unlink()
-                except OSError:
-                    pass
-            if work_snapshot.exists():
-                try:
-                    work_snapshot.unlink()
-                except OSError:
-                    pass
-            duration = time.monotonic() - started
-            return BackupResult(
-                archive_type=archive_type,
-                archive_path=final_path,
-                snapshot_path=snapshot_path,
-                size_bytes=0,
-                duration_seconds=duration,
-                success=False,
-                message="tar command timed out",
-            )
+                    completed = subprocess.run(
+                        cmd, capture_output=True, text=True, timeout=3600, check=False
+                    )
+                    returncode = completed.returncode
+                    stdout, stderr = completed.stdout, completed.stderr
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    returncode, stdout, stderr = 1, "", "tar command timed out"
+            else:
+                process = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                while process.poll() is None:
+                    if cancel_event.is_set():
+                        cancelled = True
+                        self._terminate_process(process)
+                        break
+                    if time.monotonic() - started >= 3600:
+                        timed_out = True
+                        self._terminate_process(process)
+                        break
+                    time.sleep(0.01)
+                stdout, stderr = process.communicate()
+                returncode = process.returncode
         except OSError as error:
             if temp_path.exists():
                 try:
@@ -612,7 +771,7 @@ class BackupManager:
             )
 
         duration = time.monotonic() - started
-        if completed.returncode != 0:
+        if cancelled or timed_out or returncode != 0:
             if temp_path.exists():
                 try:
                     temp_path.unlink()
@@ -623,7 +782,7 @@ class BackupManager:
                     work_snapshot.unlink()
                 except OSError:
                     pass
-            stderr = (completed.stderr or "").strip()
+            stderr = (stderr or "").strip()
             return BackupResult(
                 archive_type=archive_type,
                 archive_path=final_path,
@@ -631,11 +790,26 @@ class BackupManager:
                 size_bytes=0,
                 duration_seconds=duration,
                 success=False,
-                message=f"tar failed: {stderr or 'no stderr'}",
+                message=(
+                    "tar command cancelled"
+                    if cancelled
+                    else "tar command timed out"
+                    if timed_out
+                    else f"tar failed: {stderr or 'no stderr'}"
+                ),
             )
 
+        pending_path = job.backup_dir / f".{job.local_image_id}.pending.json"
+        pending_payload = {
+            "archive": final_path.name,
+            "archive_type": archive_type,
+            "temp": temp_path.name,
+            "work_snapshot": work_snapshot.name,
+        }
         try:
-            temp_path.replace(final_path)
+            pending_tmp = pending_path.with_name(pending_path.name + ".tmp")
+            pending_tmp.write_text(json.dumps(pending_payload), encoding="utf-8")
+            pending_tmp.replace(pending_path)
         except OSError as error:
             if temp_path.exists():
                 try:
@@ -657,13 +831,8 @@ class BackupManager:
                 message=f"could not finalize archive: {error}",
             )
 
-        try:
-            work_snapshot.replace(snapshot_path)
-        except OSError as error:
-            try:
-                final_path.unlink()
-            except OSError:
-                pass
+        recovery_error = self._recover_pending_direct_generation(job)
+        if recovery_error is not None:
             return BackupResult(
                 archive_type=archive_type,
                 archive_path=final_path,
@@ -671,10 +840,8 @@ class BackupManager:
                 size_bytes=0,
                 duration_seconds=duration,
                 success=False,
-                message=f"could not promote snapshot: {error}",
+                message=recovery_error,
             )
-
-        self._update_chain_metadata(job, final_path, archive_type)
         size = final_path.stat().st_size if final_path.exists() else 0
         return BackupResult(
             archive_type=archive_type,
@@ -695,10 +862,42 @@ class BackupManager:
         snapshot = job.backup_dir / f"{job.local_image_id}.snar"
         if not self.backup_helper_path and not snapshot.exists():
             return "full"
+        if self.backup_helper_path:
+            marker = job.backup_dir / f".{job.local_image_id}.generation.json"
+            try:
+                payload = json.loads(marker.read_text(encoding="utf-8"))
+                matching_archive = job.backup_dir / str(payload.get("archive", ""))
+                if (
+                    not isinstance(payload.get("archive"), str)
+                    or matching_archive.is_symlink()
+                    or not matching_archive.is_file()
+                    or matching_archive.stat().st_size <= 0
+                    or not str(payload.get("snapshot_sha256", "")).strip()
+                ):
+                    return "full"
+            except (OSError, json.JSONDecodeError, AttributeError):
+                return "full"
 
         latest_full = self._latest_full_timestamp(job)
         if latest_full is None:
             return "full"
+        metadata_path = self._chain_metadata_path(job)
+        if metadata_path.exists():
+            try:
+                payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return "full"
+            archives = payload.get("archives") if isinstance(payload, dict) else None
+            if isinstance(archives, list):
+                for name in archives:
+                    path = job.backup_dir / str(name)
+                    if (
+                        Path(str(name)).name != str(name)
+                        or path.is_symlink()
+                        or not path.is_file()
+                        or path.stat().st_size <= 0
+                    ):
+                        return "full"
 
         reference = now or datetime.now(timezone.utc)
         elapsed_intervals = int(
@@ -720,7 +919,13 @@ class BackupManager:
                 entry = payload.get("last_full")
                 if isinstance(entry, dict):
                     name = entry.get("archive")
-                    if isinstance(name, str):
+                    archive = job.backup_dir / str(name)
+                    if (
+                        isinstance(name, str)
+                        and archive.is_file()
+                        and not archive.is_symlink()
+                        and archive.stat().st_size > 0
+                    ):
                         return _read_timestamp_from_name(name, job.local_image_id)
 
         latest_full: Optional[datetime] = None
@@ -763,7 +968,21 @@ class BackupManager:
             )
         try:
             async with lock:
-                return await asyncio.to_thread(self.run_backup, sandbox_id)
+                cancel_event = threading.Event()
+                task = asyncio.create_task(
+                    asyncio.to_thread(
+                        self.run_backup, sandbox_id, cancel_event=cancel_event
+                    )
+                )
+                try:
+                    return await task
+                except asyncio.CancelledError:
+                    cancel_event.set()
+                    try:
+                        await asyncio.wait_for(asyncio.shield(task), timeout=10)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        pass
+                    raise
         finally:
             if not lock.locked():
                 self._running.pop(lock_key, None)

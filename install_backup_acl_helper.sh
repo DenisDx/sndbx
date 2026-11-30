@@ -27,11 +27,13 @@ main() {
 
     local service_user="$1"
     local service_uid
+    local service_gid
     local images_root
     local backup_root
     service_uid="$(id --user "$service_user")"
+    service_gid="$(id --group "$service_user")"
     images_root="$(realpath -- "${script_dir}/images")"
-    install -d --mode 0750 "${script_dir}/backup"
+    install -d --owner root --group "$service_user" --mode 0750 "${script_dir}/backup"
     backup_root="$(realpath -- "${script_dir}/backup")"
     [[ -d "$images_root" && -d "$backup_root" ]] || {
         printf 'Images or backup directory is missing.\n' >&2
@@ -44,12 +46,14 @@ main() {
     printf '%s\n' "$backup_root" > "${config_dir}/backup-root"
     printf '%s\n' "/var/lib/sndbx-backup" > "${config_dir}/state-root"
     printf '%s\n' "$service_uid" > "${config_dir}/service-uid"
+    printf '%s\n' "$service_gid" > "${config_dir}/service-gid"
     install -d --owner root --group root --mode 0700 /var/lib/sndbx-backup
     chown root:root "${config_dir}/images-root" "${config_dir}/backup-root" \
-        "${config_dir}/state-root" "${config_dir}/service-uid"
+        "${config_dir}/state-root" "${config_dir}/service-uid" "${config_dir}/service-gid"
     chmod 0644 "${config_dir}/images-root" "${config_dir}/backup-root" \
-        "${config_dir}/state-root" "${config_dir}/service-uid"
-    printf '%s ALL=(root) NOPASSWD: %s *\n' "$service_user" "$helper_path" > "$sudoers_file"
+        "${config_dir}/state-root" "${config_dir}/service-uid" "${config_dir}/service-gid"
+    printf '%s ALL=(root) NOPASSWD: %s *\n' \
+        "$service_user" "$helper_path" > "$sudoers_file"
     chmod 0440 "$sudoers_file"
     visudo --check --file "$sudoers_file"
     rm -f -- "$legacy_helper_path" "$legacy_sudoers_file"

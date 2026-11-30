@@ -11,8 +11,6 @@
   descriptor_version: "1.0",
   project: "sndbx",
   config_version: "1.0",
-  description: "sndbx root configuration and per-image sandbox overlays",
-
   root: {
     type: "object",
     description: "sndbx configuration document",
@@ -66,6 +64,10 @@
           log_mcp_requests: {
             type: "bool",
             description: "Log MCP requests and responses",
+          },
+          mcp_request_payload_logging: {
+            type: "bool",
+            description: "Store full request and response payloads in the opt-in diagnostic log",
           },
           wipe_period: {
             type: "int",

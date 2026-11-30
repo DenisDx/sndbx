@@ -87,10 +87,10 @@ class SNDBXApp:
             self.logger.info("Sandbox manager initialized")
 
             # Build local images used by configured sandboxes when not yet built.
-            self._build_startup_images()
+            await asyncio.to_thread(self._build_startup_images)
 
             # Start sandboxes that are marked to run at startup.
-            self._start_startup_sandboxes()
+            await asyncio.to_thread(self._start_startup_sandboxes)
 
             self._init_mcp_server()
 
@@ -104,10 +104,11 @@ class SNDBXApp:
 
             mcp_task = asyncio.create_task(self._start_mcp_server())
             webui_task = asyncio.create_task(self._start_webui_server())
-            await asyncio.gather(
-                self.mcp_server.started_event.wait(),
-                self.webui_server.started_event.wait(),
-            )
+            readiness = {
+                asyncio.create_task(self.mcp_server.started_event.wait()),
+                asyncio.create_task(self.webui_server.started_event.wait()),
+            }
+            await self._wait_for_listeners(mcp_task, webui_task, readiness)
             self._init_backup_manager()
             self._start_log_wiper()
             self.logger.info("Service startup completed")
@@ -121,6 +122,33 @@ class SNDBXApp:
         
         except Exception as e:
             self.logger.exception(f"Failed to start application: {e}")
+            raise
+
+    async def _wait_for_listeners(self, mcp_task, webui_task, readiness) -> None:
+        """Observe listener failure, cancellation and readiness together."""
+        pending = set(readiness)
+        listeners = {mcp_task, webui_task}
+        try:
+            while pending:
+                done, _ = await asyncio.wait(
+                    pending | listeners, return_when=asyncio.FIRST_COMPLETED
+                )
+                for listener in listeners & done:
+                    error = listener.exception()
+                    if error is not None:
+                        raise error
+                    raise RuntimeError("listener exited before reporting readiness")
+                pending.difference_update(done & pending)
+        except BaseException:
+            for listener in listeners:
+                if not listener.done():
+                    listener.cancel()
+            await asyncio.gather(*listeners, return_exceptions=True)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await self.mcp_server.stop()
+            await self.webui_server.stop()
             raise
 
     def _build_startup_images(self):

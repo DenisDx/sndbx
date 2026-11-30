@@ -13,9 +13,12 @@ from typing import Any, Callable, Dict, List, Optional
 
 from aiohttp import web
 
-from logging_utils import get_logger
+from logging_utils import get_log_lock, get_logger
 
 logger = get_logger("mcp")
+MAX_RPC_BODY_BYTES = 1024 * 1024
+MAX_SSE_SESSIONS = 256
+MAX_SSE_QUEUE = 32
 
 
 @dataclass
@@ -49,6 +52,9 @@ class MCPServer:
         self._request_log_file = None
         self._request_log_path = None
         self._request_log_max_bytes = self._request_log_limit()
+        self._request_log_payloads = bool(
+            config.get("logging", {}).get("mcp_request_payload_logging", False)
+        )
         if config.get("logging", {}).get("log_mcp_requests", False):
             root = config.get("root", ".")
             log_path = os.path.join(root, "logs", "mcp_requests.jsonl")
@@ -65,7 +71,7 @@ class MCPServer:
         self._site: Optional[web.TCPSite] = None
 
         # Legacy SSE sessions keyed by session id.
-        self._sse_queues: Dict[str, asyncio.Queue] = {}
+        self._sse_queues: Dict[str, Dict[str, Any]] = {}
 
         self._register_routes()
 
@@ -261,14 +267,31 @@ class MCPServer:
         if self._request_log_file is None:
             return
         try:
-            if type_ == "request" and isinstance(data, dict):
+            if self._request_log_payloads and type_ == "request" and isinstance(data, dict):
                 data = self._redact_request_tokens(data)
+            elif type_ == "request" and isinstance(data, dict):
+                data = {
+                    "id": data.get("id"),
+                    "method": data.get("method"),
+                    "envid": data.get("envid"),
+                    "param_keys": sorted(
+                        (data.get("params") or {}).keys()
+                    ) if isinstance(data.get("params"), dict) else [],
+                }
+            elif type_ == "response" and not self._request_log_payloads:
+                error = data.get("error") if isinstance(data, dict) else None
+                data = {
+                    "id": data.get("id") if isinstance(data, dict) else None,
+                    "ok": not bool(error),
+                    "error_code": error.get("code") if isinstance(error, dict) else None,
+                }
             entry = {"type": type_, "ts": datetime.now(timezone.utc).isoformat(), "data": data}
-            self._request_log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            with get_log_lock():
+                self._request_log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                self._rotate_request_log_if_needed()
         except Exception as exc:
             logger.warning("Failed to write MCP request log entry: %s", exc)
             return
-        self._rotate_request_log_if_needed()
 
     @staticmethod
     def _redact_request_tokens(value: Any) -> Any:
@@ -512,7 +535,13 @@ class MCPServer:
         Input: aiohttp request.
         """
 
-        raw = await request.text()
+        raw_bytes = await request.read()
+        if len(raw_bytes) > MAX_RPC_BODY_BYTES:
+            return [], f"Request body exceeds {MAX_RPC_BODY_BYTES} bytes"
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return [], "Request body must be UTF-8"
         if not raw.strip():
             return [], "Request body is empty"
 
@@ -614,24 +643,37 @@ class MCPServer:
         """
 
         session_id = (request.query.get("session_id") or "").strip() or str(uuid.uuid4())
-        queue: asyncio.Queue = asyncio.Queue()
-        self._sse_queues[session_id] = queue
-        logger.info("SSE connected: session_id=%s peer=%s", session_id, request.remote or "unknown")
-
-        stream = web.StreamResponse(
-            status=200,
-            headers={
-                "Content-Type": "text/event-stream",
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                **self._cors_headers(request),
-            },
-        )
-        await stream.prepare(request)
-
-        await self._write_sse_event(stream, "ready", {"session_id": session_id})
-
+        if session_id in self._sse_queues:
+            raise web.HTTPConflict(text="session_id is already connected")
+        if len(self._sse_queues) >= MAX_SSE_SESSIONS:
+            return web.json_response(
+                self._json_error("error", "Too many SSE sessions"), status=503
+            )
+        queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_SSE_QUEUE)
         try:
+            self._sse_queues[session_id] = {
+                "queue": queue,
+                "peer": request.remote or "unknown",
+                "authorization": request.headers.get("Authorization", ""),
+            }
+            logger.info(
+                "SSE connected: session_id=%s peer=%s",
+                session_id,
+                request.remote or "unknown",
+            )
+
+            stream = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "text/event-stream",
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    **self._cors_headers(request),
+                },
+            )
+            await stream.prepare(request)
+            await self._write_sse_event(stream, "ready", {"session_id": session_id})
+
             while True:
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=20)
@@ -641,7 +683,9 @@ class MCPServer:
         except (ConnectionResetError, asyncio.CancelledError):
             pass
         finally:
-            self._sse_queues.pop(session_id, None)
+            owner = self._sse_queues.get(session_id)
+            if owner and owner.get("queue") is queue:
+                self._sse_queues.pop(session_id, None)
             logger.info("SSE disconnected: session_id=%s peer=%s", session_id, request.remote or "unknown")
 
         return stream
@@ -665,12 +709,25 @@ class MCPServer:
         logger.info("Legacy message: peer=%s session_id=%s", request.remote or "unknown", session_id or "-")
         result = await self.handle_rpc(body, request)
 
-        if session_id and session_id in self._sse_queues:
+        owner = self._sse_queues.get(session_id)
+        if (
+            owner
+            and owner.get("peer") == (request.remote or "unknown")
+            and owner.get("authorization") == request.headers.get("Authorization", "")
+        ):
             try:
-                self._sse_queues[session_id].put_nowait(result)
+                owner["queue"].put_nowait(result)
                 logger.info("Legacy message forwarded to SSE: session_id=%s", session_id)
-            except Exception:
-                pass
+            except asyncio.QueueFull:
+                return web.json_response(
+                    self._json_error(body.get("id"), "SSE session queue is full"),
+                    status=429,
+                )
+        elif session_id:
+            return web.json_response(
+                self._json_error(body.get("id"), "SSE session is unknown or owned by another client"),
+                status=403,
+            )
 
         return web.json_response(result)
 

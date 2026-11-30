@@ -7,10 +7,13 @@ import subprocess
 import json
 import re
 import os
+import selectors
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
@@ -18,6 +21,7 @@ from dataclasses import dataclass
 from logging_utils import get_logger
 
 logger = get_logger("sandbox_manager")
+_SAFE_LOCAL_IMAGE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 @dataclass
@@ -39,6 +43,16 @@ class DockerSandboxManager:
         root = str(config.get('root') or '').strip() or os.getcwd()
         self.root_dir = Path(root).resolve()
         self.images_dir = self.root_dir / 'images'
+        self._operation_locks: Dict[str, threading.RLock] = {}
+        self._operation_locks_guard = threading.Lock()
+
+    @contextmanager
+    def operation_lock(self, sandbox_id: str):
+        """Serialize manager-boundary operations across all frontends."""
+        with self._operation_locks_guard:
+            lock = self._operation_locks.setdefault(sandbox_id, threading.RLock())
+        with lock:
+            yield
     
     def _run_docker_cmd(self, cmd: List[str], timeout: int = 30) -> tuple[bool, str]:
         """Run docker command and return (success, output)"""
@@ -111,10 +125,22 @@ class DockerSandboxManager:
         }
         candidate_ids = configured_ids or {ref.split(':', 1)[0]}
         for local_id in sorted(candidate_ids):
-            image_dir = self.images_dir / local_id
-            if image_dir.is_dir():
+            if not _SAFE_LOCAL_IMAGE_ID.fullmatch(local_id):
+                continue
+            image_dir = self._resolved_image_dir(local_id)
+            if image_dir is not None:
                 return local_id
         return None
+
+    def _resolved_image_dir(self, local_id: str) -> Optional[Path]:
+        """Resolve an image directory while enforcing safe images/ containment."""
+        if not isinstance(local_id, str) or not _SAFE_LOCAL_IMAGE_ID.fullmatch(local_id):
+            return None
+        root = self.images_dir.resolve()
+        candidate = (root / local_id).resolve()
+        if candidate.parent != root or candidate.is_symlink() or not candidate.is_dir():
+            return None
+        return candidate
 
     def _docker_image_exists(self, image_ref: str) -> bool:
         """Check if image exists in local Docker image store."""
@@ -122,24 +148,28 @@ class DockerSandboxManager:
         return ok
 
     def _run_host_prepare_script(self, sandbox_id: str, sandbox_cfg: Dict[str, Any]) -> tuple[bool, str]:
-        """Run an image-local privileged host preparation script before deployment."""
-        script_name = sandbox_cfg.get('host_prepare_script')
-        if script_name is None:
+        """Run an explicitly approved, root-owned host helper before deployment."""
+        helper_id = sandbox_cfg.get('host_prepare_helper_id')
+        legacy_name = sandbox_cfg.get('host_prepare_script')
+        if helper_id is None:
+            helper_id = legacy_name
+        elif legacy_name is not None and legacy_name != helper_id:
+            return False, 'host_prepare_helper_id and host_prepare_script disagree'
+        if helper_id is None:
             return True, ''
-        if not isinstance(script_name, str) or not script_name.strip():
-            return False, 'host_prepare_script must be a non-empty string'
-
-        local_id = self._local_image_id_for_ref(str(sandbox_cfg.get('image', '')))
-        if not local_id:
-            return False, 'host_prepare_script requires a local image'
-        image_dir = (self.images_dir / local_id).resolve()
-        script_path = (image_dir / script_name).resolve()
-        if image_dir not in script_path.parents or not script_path.is_file():
-            return False, f'host_prepare_script not found in image directory: {script_name}'
+        if not isinstance(helper_id, str) or not helper_id.strip():
+            return False, 'host_prepare_helper_id must be a non-empty helper ID'
+        if legacy_name is not None:
+            logger.warning(
+                "Sandbox '%s' uses legacy host_prepare_script; migrate to "
+                "host_prepare_helper_id=%s after provisioning the reviewed helper",
+                sandbox_id,
+                helper_id,
+            )
 
         try:
             result = subprocess.run(
-                ['sudo', '-n', str(script_path)],
+                ['sudo', '-n', '/usr/local/libexec/sndbx-host-helper', helper_id],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -150,14 +180,19 @@ class DockerSandboxManager:
             return False, f'could not run host_prepare_script: {error}'
         if result.returncode != 0:
             output = (result.stdout + result.stderr).strip()
-            return False, output or 'host_prepare_script failed'
+            return False, (
+                f'reviewed helper {helper_id} failed: '
+                f"{output or 'host_prepare_script failed'}"
+            )
         return True, (result.stdout + result.stderr).strip()
 
     def _build_local_image(
         self, local_id: str, image_ref: str, no_cache: bool = False, pull: bool = False
     ) -> tuple[bool, str]:
         """Build image_ref from images/<local_id>/Dockerfile with optional base-image pull."""
-        image_dir = self.images_dir / local_id
+        image_dir = self._resolved_image_dir(local_id)
+        if image_dir is None:
+            return False, f"Unsafe or missing local image directory: {local_id}"
         dockerfile = image_dir / 'Dockerfile'
         if not dockerfile.is_file():
             return False, f"Dockerfile not found: {dockerfile}"
@@ -191,7 +226,9 @@ class DockerSandboxManager:
         local_id = self._local_image_id_for_ref(image_ref)
         if not local_id:
             return False, f"Local image folder not found for '{image_ref}'"
-        image_dir = (self.images_dir / local_id).resolve()
+        image_dir = self._resolved_image_dir(local_id)
+        if image_dir is None:
+            return False, f"Unsafe local image directory: {local_id}"
 
         root_ok, root_output = self._run_git_cmd(image_dir, ['rev-parse', '--show-toplevel'])
         if not root_ok:
@@ -697,6 +734,7 @@ class DockerSandboxManager:
                 for key in sandbox_cfg.get('ssh_keys', [])
                 if isinstance(key, str) and key.strip()
             )),
+            'ssh_keys_managed': bool(sandbox_cfg.get('ssh_keys_managed', False)),
         }
         ctx_json = json.dumps(ctx, ensure_ascii=True)
 
@@ -1239,6 +1277,7 @@ pkill -x sshd || true
         timeout: int = 30,
         encoding: str = "utf-8",
         errors: str = "replace",
+        max_output_bytes: Optional[int] = None,
     ) -> tuple[bool, str]:
         """Execute an argv vector inside the sandbox without a shell.
 
@@ -1253,18 +1292,100 @@ pkill -x sshd || true
         logger.info("Executing argv in sandbox '%s': %s", sandbox_id, argv)
         payload = stdin_data.encode(encoding, errors) if stdin_data is not None else None
         try:
-            result = subprocess.run(
+            process = subprocess.Popen(
                 ['docker'] + command,
-                input=payload,
-                capture_output=True,
-                timeout=timeout,
+                stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
             )
-            output = (result.stdout + result.stderr).decode(encoding, errors)
-            return result.returncode == 0, output
+            output, returncode, exceeded = self._bounded_communicate(
+                process, payload, timeout, max_output_bytes
+            )
+            decoded = output.decode(encoding, errors)
+            if exceeded:
+                return False, (
+                    f"Command output exceeds {max_output_bytes} bytes"
+                )
+            return returncode == 0, decoded
         except subprocess.TimeoutExpired:
             return False, "Command timed out"
         except Exception as exc:
             return False, str(exc)
+
+    @staticmethod
+    def _bounded_communicate(
+        process: subprocess.Popen,
+        payload: Optional[bytes],
+        timeout: float,
+        max_output_bytes: Optional[int],
+    ) -> tuple[bytes, int, bool]:
+        """Stream one process while enforcing timeout and output memory bounds."""
+        assert process.stdout is not None
+        output = bytearray()
+        pending = memoryview(payload or b"")
+        deadline = time.monotonic() + timeout
+        exceeded = False
+        selector = selectors.DefaultSelector()
+        os.set_blocking(process.stdout.fileno(), False)
+        selector.register(process.stdout, selectors.EVENT_READ)
+        if process.stdin is not None and pending:
+            os.set_blocking(process.stdin.fileno(), False)
+            selector.register(process.stdin, selectors.EVENT_WRITE)
+        elif process.stdin is not None:
+            process.stdin.close()
+
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                events = selector.select(min(remaining, 0.1))
+                if not events and process.poll() is not None:
+                    break
+                for key, _ in events:
+                    if key.fileobj is process.stdout:
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                        if not chunk:
+                            selector.unregister(process.stdout)
+                            continue
+                        if (
+                            max_output_bytes is not None
+                            and len(output) + len(chunk) > max_output_bytes
+                        ):
+                            allowed = max_output_bytes - len(output)
+                            if allowed > 0:
+                                output.extend(chunk[:allowed])
+                            exceeded = True
+                            process.terminate()
+                            continue
+                        output.extend(chunk)
+                    elif key.fileobj is process.stdin:
+                        try:
+                            written = os.write(process.stdin.fileno(), pending)
+                            pending = pending[written:]
+                        except BrokenPipeError:
+                            pending = pending[len(pending):]
+                        if not pending:
+                            selector.unregister(process.stdin)
+                            process.stdin.close()
+                if process.poll() is not None and not selector.get_map():
+                    break
+            returncode = process.wait(timeout=max(0.1, deadline - time.monotonic()))
+            return bytes(output), returncode, exceeded
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            raise
+        finally:
+            selector.close()
+            if process.stdout is not None and not process.stdout.closed:
+                process.stdout.close()
+            if process.stdin is not None and not process.stdin.closed:
+                process.stdin.close()
 
     def restart_sandbox(self, sandbox_id: str) -> tuple[bool, str]:
         """Restart a sandbox after Docker has stopped its previous task."""

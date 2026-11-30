@@ -492,10 +492,10 @@
   <div id="app-screen">
     <nav>
       <span class="brand">sndbx</span>
-      <button id="nav-dashboard" class="active" onclick="showPage('dashboard')">Dashboard</button>
-      <button id="nav-settings" onclick="showPage('settings')">Settings</button>
-      <button id="nav-console" onclick="showPage('console')">Console</button>
-      <button id="nav-mcp" onclick="showPage('mcp')">MCP test</button>
+      <button id="nav-dashboard" class="active" data-page="dashboard">Dashboard</button>
+      <button id="nav-settings" data-page="settings">Settings</button>
+      <button id="nav-console" data-page="console">Console</button>
+      <button id="nav-mcp" data-page="mcp">MCP test</button>
       <span class="spacer"></span>
       <span id="service-indicator" class="badge ok">Online</span>
       <button id="restart-service-btn">Restart Service</button>
@@ -686,11 +686,11 @@
       <div class="mcp-section">
         <div class="card-title">Template Requests</div>
         <div class="mcp-templates">
-          <button onclick="mcpLoadTemplate('tools-list')">List Tools</button>
-          <button onclick="mcpLoadTemplate('resources-list')">List Resources</button>
-          <button onclick="mcpLoadTemplate('prompts-list')">List Prompts</button>
-          <button onclick="mcpLoadTemplate('execute-ls-al')">Execute ls -al</button>
-          <button onclick="mcpLoadTemplate('custom')">Custom Request</button>
+          <button data-mcp-template="tools-list">List Tools</button>
+          <button data-mcp-template="resources-list">List Resources</button>
+          <button data-mcp-template="prompts-list">List Prompts</button>
+          <button data-mcp-template="execute-ls-al">Execute ls -al</button>
+          <button data-mcp-template="custom">Custom Request</button>
         </div>
       </div>
 

@@ -20,7 +20,8 @@
       "sandbox_manager": "info",
       "ssh": "info"
     },
-    log_mcp_requests: true,
+    log_mcp_requests: false,
+    mcp_request_payload_logging: false,
     wipe_period: ${LOG_WIPE_PERIOD:-0},
     // Seconds of log history to keep when wiping; defaults to wipe_period.
     wipe_max_age: ${LOG_WIPE_MAX_AGE:-0},
@@ -46,10 +47,10 @@
 
   mcp: {
     port: ${MCP_PORT:-30081},
-    bind: "${MCP_HOST:-0.0.0.0}",
+    bind: "${MCP_HOST:-127.0.0.1}",
     auth: {
       mode: "token",
-      tokens: ["${MCP_TOKENS:-test-token-123456789}"]
+      tokens: ["${MCP_TOKENS}"]
     },
     items: []  // reserved for future multi-backend support
   },
@@ -64,6 +65,7 @@
         disk_max: "${VM_DISK_MAX:-20G}",
         network_traffic_max: "${VM_NETWORK_TRAFFIC_MAX:-100G}",
         persistent: true,
+        ssh_keys_managed: true,
         run_at_startup: true,
         ssh_keys: [],
         shared_directories: [
@@ -73,16 +75,10 @@
             permission: "rw"
           },
           {
-            host_path: "${SNDBX_ROOT}/shared/default_sandbox_1/.ssh",
-            guest_path: "/root/.ssh",
-            mount_type: "dir",
-            permission: "rw"
-          },
-          {
             host_path: "${SNDBX_ROOT}/shared/default_sandbox_1/shared",
             guest_path: "/root/shared",
             permission: "rw",
-            host_mode: "0777"
+            host_mode: "0750"
           }
         ]
       },
@@ -94,6 +90,7 @@
         disk_max: "${VM_DISK_MAX:-20G}",
         network_traffic_max: "${VM_NETWORK_TRAFFIC_MAX:-100G}",
         persistent: true,
+        ssh_keys_managed: true,
         run_at_startup: false,
         ssh_keys: [
           "${MY_SSH_PUBLIC_KEY}"
@@ -105,16 +102,10 @@
             permission: "rw"
           },
           {
-            host_path: "${SNDBX_ROOT}/shared/default_sandbox_1/.ssh",
-            guest_path: "/root/.ssh",
-            mount_type: "dir",
-            permission: "rw"
-          },
-          {
             host_path: "${SNDBX_ROOT}/shared/default_sandbox_1/shared",
             guest_path: "/root/shared",
             permission: "rw",
-            host_mode: "0777"
+            host_mode: "0750"
           }
         ]
       },
@@ -126,6 +117,7 @@
         disk_max: "${VM_DISK_MAX:-20G}",
         network_traffic_max: "${VM_NETWORK_TRAFFIC_MAX:-100G}",
         persistent: true,
+        ssh_keys_managed: true,
         run_at_startup: false,
         ssh_keys: [
           "${MY_SSH_PUBLIC_KEY}"
@@ -141,16 +133,10 @@
         // },
         shared_directories: [
           {
-            host_path: "${SNDBX_ROOT}/shared/mcp_toolbox_1/.ssh",
-            guest_path: "/root/.ssh",
-            mount_type: "dir",
-            permission: "rw"
-          },
-          {
             host_path: "${SNDBX_ROOT}/shared/mcp_toolbox_1/shared",
             guest_path: "/root/shared",
             permission: "rw",
-            host_mode: "0777"
+            host_mode: "0750"
           }
         ],
         // Generic host->VM published services (not limited to MCP)
@@ -219,9 +205,9 @@
   users: {
     items: [
       {
-        login: "testuser",
-        password: "testpass",
-        token: "test-token-123456789",
+        login: "${ROOT_USER:-admin}",
+        password: "${ROOT_PASSWORD}",
+        token: "${MCP_TOKENS}",
         envids: ["default-env-token", "mcp-toolbox-env-token"]
       }
     ]

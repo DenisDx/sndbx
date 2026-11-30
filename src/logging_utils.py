@@ -128,7 +128,7 @@ def _ensure_state() -> LoggingState:
             tzinfo=tzinfo,
             default_level=20,
             tag_levels={},
-            lock=threading.Lock(),
+            lock=threading.RLock(),
         )
     return _state
 
@@ -152,7 +152,7 @@ def configure_logging(config: Dict[str, Any], root_dir: str) -> None:
         tzinfo=tzinfo,
         default_level=_coerce_level_value(logging_cfg.get("level", "info")),
         tag_levels=tag_levels,
-        lock=threading.Lock(),
+        lock=threading.RLock(),
     )
 
     root_logger = logging.getLogger()
@@ -294,12 +294,31 @@ def _parse_log_timestamp(line: str) -> Optional[datetime]:
     return parsed
 
 
+def get_log_lock() -> threading.Lock:
+    """Return the lock shared by log writers, rotation and retention."""
+    return _ensure_state().lock
+
+
 def _rewrite_in_place(path: Path, lines: List[str]) -> None:
     """Replace a file's content without replacing its inode."""
     with path.open("r+", encoding="utf-8") as handle:
         handle.seek(0)
         handle.write("".join(lines))
         handle.truncate()
+
+
+def _stream_rewrite(path: Path, source: Path) -> None:
+    """Copy staged retained bytes back into an open log inode."""
+    with source.open("rb") as src, path.open("r+b") as destination:
+        destination.seek(0)
+        destination.truncate()
+        while True:
+            chunk = src.read(64 * 1024)
+            if not chunk:
+                break
+            destination.write(chunk)
+        destination.flush()
+        os.fsync(destination.fileno())
 
 
 def _wipe_text_log(path: Path, cutoff: datetime) -> int:
@@ -309,59 +328,66 @@ def _wipe_text_log(path: Path, cutoff: datetime) -> int:
     timestamp. Continuation lines inherit the timestamp of the entry they
     belong to, so a multi-line traceback is removed as a whole.
     """
-    try:
-        content = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return 0
-    kept: List[str] = []
+    staged = path.with_name(f".{path.name}.wipe")
     removed = 0
     entry_stamp: Optional[datetime] = None
-    for line in content.splitlines(keepends=True):
-        stamp = _parse_log_timestamp(line)
-        if stamp is not None:
-            entry_stamp = stamp
-        elif entry_stamp is None:
-            # An orphaned continuation line whose entry header is gone.
-            removed += 1
-            continue
-        if entry_stamp < cutoff:
-            removed += 1
-            continue
-        kept.append(line)
-    if removed:
-        _rewrite_in_place(path, kept)
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as source, staged.open(
+            "w", encoding="utf-8"
+        ) as target:
+            for line in source:
+                stamp = _parse_log_timestamp(line)
+                if stamp is not None:
+                    entry_stamp = stamp
+                elif entry_stamp is None:
+                    removed += 1
+                    continue
+                if entry_stamp < cutoff:
+                    removed += 1
+                    continue
+                target.write(line)
+        if removed:
+            _stream_rewrite(path, staged)
+    except OSError:
+        return 0
+    finally:
+        staged.unlink(missing_ok=True)
     return removed
 
 
 def _wipe_jsonl_log(path: Path, cutoff: datetime) -> int:
     """Drop JSONL log entries older than the cutoff; return the removed count."""
+    staged = path.with_name(f".{path.name}.wipe")
+    removed = 0
     try:
-        content = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("r", encoding="utf-8", errors="replace") as source, staged.open(
+            "w", encoding="utf-8"
+        ) as target:
+            for line in source:
+                stamp = None
+                try:
+                    entry = json.loads(line)
+                except (json.JSONDecodeError, TypeError):
+                    entry = None
+                if isinstance(entry, dict):
+                    raw = entry.get("ts")
+                    if isinstance(raw, str):
+                        try:
+                            stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                        except ValueError:
+                            stamp = None
+                        if stamp is not None and stamp.tzinfo is None:
+                            stamp = stamp.replace(tzinfo=timezone.utc)
+                if stamp is not None and stamp < cutoff:
+                    removed += 1
+                    continue
+                target.write(line)
+        if removed:
+            _stream_rewrite(path, staged)
     except OSError:
         return 0
-    kept: List[str] = []
-    removed = 0
-    for line in content.splitlines(keepends=True):
-        stamp = None
-        try:
-            entry = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
-            entry = None
-        if isinstance(entry, dict):
-            raw = entry.get("ts")
-            if isinstance(raw, str):
-                try:
-                    stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                except ValueError:
-                    stamp = None
-                if stamp is not None and stamp.tzinfo is None:
-                    stamp = stamp.replace(tzinfo=timezone.utc)
-        if stamp is not None and stamp < cutoff:
-            removed += 1
-            continue
-        kept.append(line)
-    if removed:
-        _rewrite_in_place(path, kept)
+    finally:
+        staged.unlink(missing_ok=True)
     return removed
 
 
@@ -378,13 +404,14 @@ def wipe_expired_logs(logs_dir: Path, max_age_seconds: float) -> Dict[str, int]:
         return {}
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=float(max_age_seconds))
     removed: Dict[str, int] = {}
-    for path in sorted(directory.glob("*.log")):
-        count = _wipe_text_log(path, cutoff)
-        if count:
-            removed[path.name] = count
-    jsonl = directory / "mcp_requests.jsonl"
-    if jsonl.is_file():
-        count = _wipe_jsonl_log(jsonl, cutoff)
-        if count:
-            removed[jsonl.name] = count
+    with get_log_lock():
+        for path in sorted(directory.glob("*.log")):
+            count = _wipe_text_log(path, cutoff)
+            if count:
+                removed[path.name] = count
+        for path in sorted(directory.glob("mcp_requests.jsonl*")):
+            if path.is_file():
+                count = _wipe_jsonl_log(path, cutoff)
+                if count:
+                    removed[path.name] = count
     return removed

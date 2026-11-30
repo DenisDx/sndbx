@@ -25,6 +25,7 @@ import threading
 import time
 import tty
 import asyncio
+from contextlib import contextmanager
 from urllib.parse import urlparse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,7 +62,8 @@ class SessionStore:
         self.root_dir = root_dir
         self.ttl_seconds = max(60, int(ttl_seconds or 86400))
         self.sessions_dir = self.root_dir / "sessions"
-        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self.sessions_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.sessions_dir, 0o700)
 
     def _session_path(self, token: str) -> Path:
         """Map token to session file path."""
@@ -92,7 +94,9 @@ class SessionStore:
             "expires_at": (now.timestamp() + self.ttl_seconds),
         }
         payload["expires_at"] = datetime.fromtimestamp(payload["expires_at"], tz=timezone.utc).isoformat()
-        self._session_path(token).write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
+        path = self._session_path(token)
+        path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
+        path.chmod(0o600)
         return token
 
     def get(self, token: str) -> Optional[Dict[str, Any]]:
@@ -134,6 +138,7 @@ class SSHManager:
         self.data_dir = root_dir / "data"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.data_dir / "ssh_allocations.json"
+        self._lock = threading.Lock()
         self.session_ttl_seconds = max(0, int(session_ttl_seconds or 0))
 
         start = int(port_range[0]) if len(port_range) > 0 else 30200
@@ -154,8 +159,26 @@ class SSHManager:
             return {}
 
     def _save(self, data: Dict[str, Dict[str, Any]]) -> None:
-        """Persist allocations map to disk."""
-        self.path.write_text(json.dumps(data, ensure_ascii=True, indent=2), encoding="utf-8")
+        """Atomically persist allocations with private file permissions."""
+        temp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        with temp.open("w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=True, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, 0o600)
+        temp.replace(self.path)
+
+    @contextmanager
+    def _exclusive_state(self):
+        """Serialize allocation transactions across manager processes."""
+        lock_path = self.path.with_name(f".{self.path.name}.lock")
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            os.chmod(lock_path, 0o600)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def get(self, sandbox_id: str) -> Optional[int]:
         """Return reserved host port for sandbox if present."""
@@ -176,27 +199,92 @@ class SSHManager:
         except (ProcessLookupError, PermissionError):
             return False
 
+    @staticmethod
+    def _process_start_ticks(pid: int) -> Optional[int]:
+        """Return the Linux process start time for PID reuse detection."""
+        try:
+            text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            close = text.rfind(")")
+            fields = text[close + 2:].split()
+            return int(fields[19])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    @staticmethod
+    def _process_cmdline(pid: int) -> List[str]:
+        """Return argv for a live process from procfs."""
+        try:
+            return [
+                part.decode("utf-8", errors="replace")
+                for part in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                if part
+            ]
+        except OSError:
+            return []
+
+    def _owns_forwarder(self, row: Dict[str, Any]) -> bool:
+        """Return whether the recorded PID still identifies the original socat."""
+        try:
+            pid = int(row["socat_pid"])
+            port = int(row["port"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        start_ticks = self._process_start_ticks(pid)
+        argv = self._process_cmdline(pid)
+        expected_start = row.get("start_ticks")
+        if start_ticks is None or expected_start != start_ticks:
+            return False
+        return (
+            bool(argv)
+            and Path(argv[0]).name == "socat"
+            and f"TCP-LISTEN:{port},fork,reuseaddr" in argv
+            and f"TCP:{row.get('container_ip')}:22" in argv
+        )
+
+    def _terminate_owned(self, row: Dict[str, Any]) -> bool:
+        """Terminate an owned forwarder with TERM/KILL deadlines."""
+        if not self._owns_forwarder(row):
+            return False
+        pid = int(row["socat_pid"])
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and self._owns_forwarder(row):
+            time.sleep(0.05)
+        if self._owns_forwarder(row):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                return True
+            except (ProcessLookupError, PermissionError):
+                return False
+        return True
+
     def open(self, sandbox_id: str, container_ip: str) -> tuple[bool, Optional[int], Optional[str]]:
+        """Reserve and persist one forwarder under the allocation lock."""
+        with self._exclusive_state():
+            return self._open_unlocked(sandbox_id, container_ip)
+
+    def _open_unlocked(
+        self, sandbox_id: str, container_ip: str
+    ) -> tuple[bool, Optional[int], Optional[str]]:
         """Reserve a host port and start a socat forwarder to container_ip:22.
 
         Returns (ok, host_port, error_message).
         """
-        data = self._load()
+        with self._lock:
+            data = self._load()
 
-        row = data.get(sandbox_id, {})
-        existing_port = row.get("port")
-        existing_pid = row.get("socat_pid")
+            row = data.get(sandbox_id, {})
+            existing_port = row.get("port")
+            existing_pid = row.get("socat_pid")
 
-        # Reuse existing forwarder if still alive.
-        if existing_port and existing_pid and self._is_alive(int(existing_pid)):
-            return True, int(existing_port), None
+            if existing_port and existing_pid and self._owns_forwarder(row):
+                return True, int(existing_port), None
 
-        # Kill stale socat if it died.
-        if existing_pid:
-            try:
-                os.kill(int(existing_pid), 9)
-            except Exception:
-                pass
+            if existing_pid:
+                self._terminate_owned(row)
 
         # Pick a free port.
         used = {int(v.get("port")) for v in data.values() if isinstance(v, dict) and "port" in v}
@@ -234,47 +322,43 @@ class SSHManager:
         if not self._is_alive(proc.pid):
             return False, None, f"socat exited immediately (port {chosen} busy or container unreachable)"
 
-        data[sandbox_id] = {
+        with self._lock:
+            data[sandbox_id] = {
             "port": chosen,
             "socat_pid": proc.pid,
             "container_ip": container_ip,
             "allocated_at": _utc_now().isoformat(),
-        }
-        self._save(data)
+            "start_ticks": self._process_start_ticks(proc.pid),
+            }
+            self._save(data)
         ssh_logger.info("socat forwarder started: host:%d -> %s:22 (pid %d)", chosen, container_ip, proc.pid)
         return True, chosen, None
 
     def close(self, sandbox_id: str) -> bool:
         """Kill socat forwarder and release port for sandbox."""
-        data = self._load()
-        row = data.pop(sandbox_id, None)
-        if row is None:
-            return False
-        pid = row.get("socat_pid")
-        if pid:
-            try:
-                os.kill(int(pid), 15)  # SIGTERM
-            except Exception:
-                try:
-                    os.kill(int(pid), 9)
-                except Exception:
-                    pass
-        self._save(data)
+        with self._exclusive_state(), self._lock:
+            data = self._load()
+            row = data.pop(sandbox_id, None)
+            if row is None:
+                return False
+            self._terminate_owned(row)
+            self._save(data)
         ssh_logger.info("SSH forwarder closed for sandbox '%s'", sandbox_id)
         return True
 
     def cleanup_dead_forwarders(self) -> None:
         """Remove stale entries whose socat processes have already died."""
-        data = self._load()
-        changed = False
-        for sid, row in list(data.items()):
-            pid = row.get("socat_pid")
-            if pid and not self._is_alive(int(pid)):
-                ssh_logger.info("Removing stale SSH forwarder record for sandbox '%s' (pid %d dead)", sid, pid)
-                del data[sid]
-                changed = True
-        if changed:
-            self._save(data)
+        with self._exclusive_state(), self._lock:
+            data = self._load()
+            changed = False
+            for sid, row in list(data.items()):
+                pid = row.get("socat_pid")
+                if pid and not self._owns_forwarder(row):
+                    ssh_logger.info("Removing stale SSH forwarder record for sandbox '%s' (pid %d dead)", sid, pid)
+                    del data[sid]
+                    changed = True
+            if changed:
+                self._save(data)
 
     def expire_stale(self, now: Optional[datetime] = None) -> List[str]:
         """Release forwarders whose reservation is older than the session TTL.
@@ -286,35 +370,31 @@ class SSHManager:
             return []
         reference = now or _utc_now()
         cutoff = reference.timestamp() - self.session_ttl_seconds
-        data = self._load()
-        expired: List[str] = []
-        for sandbox_id, row in list(data.items()):
-            if not isinstance(row, dict):
-                continue
-            allocated = row.get("allocated_at")
-            try:
-                stamp = datetime.fromisoformat(str(allocated))
-            except (TypeError, ValueError):
-                continue
-            if stamp.tzinfo is None:
-                stamp = stamp.replace(tzinfo=timezone.utc)
-            if stamp.timestamp() > cutoff:
-                continue
-            pid = row.get("socat_pid")
-            if pid:
+        with self._exclusive_state(), self._lock:
+            data = self._load()
+            expired: List[str] = []
+            for sandbox_id, row in list(data.items()):
+                if not isinstance(row, dict):
+                    continue
+                allocated = row.get("allocated_at")
                 try:
-                    os.kill(int(pid), 15)
-                except Exception:
-                    pass
-            del data[sandbox_id]
-            expired.append(sandbox_id)
-            ssh_logger.info(
-                "Released SSH forwarder for sandbox '%s' after the %d s session TTL",
-                sandbox_id,
-                self.session_ttl_seconds,
-            )
-        if expired:
-            self._save(data)
+                    stamp = datetime.fromisoformat(str(allocated))
+                except (TypeError, ValueError):
+                    continue
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                if stamp.timestamp() > cutoff:
+                    continue
+                self._terminate_owned(row)
+                del data[sandbox_id]
+                expired.append(sandbox_id)
+                ssh_logger.info(
+                    "Released SSH forwarder for sandbox '%s' after the %d s session TTL",
+                    sandbox_id,
+                    self.session_ttl_seconds,
+                )
+            if expired:
+                self._save(data)
         return expired
 
 
@@ -435,6 +515,23 @@ class WebUIServer:
         self._restart_state_ttl_sec: float = 120.0
         self._image_builds: Dict[str, Dict[str, Any]] = {}
         self._image_builds_lock = threading.Lock()
+        self._sandbox_locks: Dict[str, asyncio.Lock] = {}
+
+    async def _run_blocking(self, sandbox_id: str, function, *args):
+        """Run one blocking operation through the shared manager boundary lock."""
+        if sandbox_id:
+            lock = self._sandbox_locks.setdefault(sandbox_id, asyncio.Lock())
+            async with lock:
+                operation_lock = getattr(type(self.sandbox_manager), "operation_lock", None)
+
+                def invoke():
+                    if operation_lock is None:
+                        return function(*args)
+                    with operation_lock(self.sandbox_manager, sandbox_id):
+                        return function(*args)
+
+                return await asyncio.to_thread(invoke)
+        return await asyncio.to_thread(function, *args)
 
     def _startup_overrides_path(self) -> Path:
         """Return the persistent Auto-start override state-file path."""
@@ -927,11 +1024,16 @@ class WebUIServer:
 
         @app.get("/api/status")
         async def status_endpoint(session: Dict[str, Any] = Depends(self._require_session)):
+            health, containers, images = await asyncio.gather(
+                asyncio.to_thread(self._health_checks),
+                asyncio.to_thread(self._containers_view),
+                asyncio.to_thread(self._images_view),
+            )
             return {
                 "service_state": self._service_state(),
-                "health": self._health_checks(),
-                "containers": self._containers_view(),
-                "images": self._images_view(),
+                "health": health,
+                "containers": containers,
+                "images": images,
                 "session": {
                     "login": session.get("login", ""),
                 },
@@ -986,25 +1088,37 @@ class WebUIServer:
             action = body.action.strip().lower()
 
             if action in ("auto_start_enable", "auto_start_disable"):
-                ok, message = self._set_sandbox_auto_start(
-                    sandbox_id, action == "auto_start_enable", session
+                ok, message = await self._run_blocking(
+                    sandbox_id,
+                    self._set_sandbox_auto_start,
+                    sandbox_id,
+                    action == "auto_start_enable",
+                    session,
                 )
                 return {"ok": ok, "message": message}
 
             if action == "start":
-                ok, out = self.sandbox_manager.start_sandbox(sandbox_id)
+                ok, out = await self._run_blocking(
+                    sandbox_id, self.sandbox_manager.start_sandbox, sandbox_id
+                )
                 return {"ok": ok, "message": out}
 
             if action == "stop":
-                ok, out = self.sandbox_manager.stop_sandbox(sandbox_id)
+                ok, out = await self._run_blocking(
+                    sandbox_id, self.sandbox_manager.stop_sandbox, sandbox_id
+                )
                 return {"ok": ok, "message": out}
 
             if action == "restart":
-                ok, out = self.sandbox_manager.restart_sandbox(sandbox_id)
+                ok, out = await self._run_blocking(
+                    sandbox_id, self.sandbox_manager.restart_sandbox, sandbox_id
+                )
                 return {"ok": ok, "message": out}
 
             if action == "recreate":
-                ok, out = self.sandbox_manager.recreate_sandbox(sandbox_id)
+                ok, out = await self._run_blocking(
+                    sandbox_id, self.sandbox_manager.recreate_sandbox, sandbox_id
+                )
                 return {"ok": ok, "message": out}
 
             if action == "ssh_open":
@@ -1014,19 +1128,30 @@ class WebUIServer:
                 if not authorized_keys:
                     return {"ok": False, "error": "no_ssh_keys",
                             "message": "No SSH keys configured. Add public keys to ssh_keys in config.json5."}
-                status = self.sandbox_manager.get_status(sandbox_id)
+                status = await self._run_blocking(
+                    sandbox_id, self.sandbox_manager.get_status, sandbox_id
+                )
                 if not status.running:
                     return {"ok": False, "error": "sandbox_not_running",
                             "message": "Sandbox is not running. Start it first."}
-                container_ip = self.sandbox_manager.get_container_ip(sandbox_id)
+                container_ip = await self._run_blocking(
+                    sandbox_id, self.sandbox_manager.get_container_ip, sandbox_id
+                )
                 if not container_ip:
                     return {"ok": False, "error": "no_container_ip",
                             "message": "Could not determine container IP address."}
                 if not sandbox_cfg.get("ssh_setup_via_image_hook", False):
-                    setup_ok, setup_msg = self.sandbox_manager.exec_ssh_setup(sandbox_id, authorized_keys)
+                    setup_ok, setup_msg = await self._run_blocking(
+                        sandbox_id,
+                        self.sandbox_manager.exec_ssh_setup,
+                        sandbox_id,
+                        authorized_keys,
+                    )
                     if not setup_ok:
                         return {"ok": False, "error": "ssh_setup_failed", "message": setup_msg}
-                ok, port, err = self.ssh_pool.open(sandbox_id, container_ip)
+                ok, port, err = await self._run_blocking(
+                    sandbox_id, self.ssh_pool.open, sandbox_id, container_ip
+                )
                 if not ok and err == "socat_not_installed":
                     return {
                         "ok": False,
@@ -1037,7 +1162,9 @@ class WebUIServer:
                         "message": f"SSH ready. Connect: ssh {ssh_user}@<host> -p {port}" if ok else err}
 
             if action == "ssh_close":
-                ok = self.ssh_pool.close(sandbox_id)
+                ok = await self._run_blocking(
+                    sandbox_id, self.ssh_pool.close, sandbox_id
+                )
                 return {"ok": ok}
 
             raise HTTPException(status_code=400, detail="Unknown action")
@@ -1102,7 +1229,9 @@ class WebUIServer:
 
             # Ensure sandbox is running before opening terminal session.
             logger.info("ws_console: ensuring sandbox '%s' is running", sandbox_id)
-            if not self._ensure_sandbox_running(sandbox_id):
+            if not await self._run_blocking(
+                sandbox_id, self._ensure_sandbox_running, sandbox_id
+            ):
                 logger.warning("ws_console: could not start sandbox '%s'", sandbox_id)
                 await websocket.send_text("\r\n[sndbx] Unable to start sandbox for console session.\r\n")
                 await websocket.close(code=1011)

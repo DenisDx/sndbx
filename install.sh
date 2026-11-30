@@ -198,8 +198,8 @@ mkdir -p "$SHARED_DIR" "$DATA_DIR" "$LOG_DIR" "$SESSIONS_DIR" "$BACKUP_DIR"
 log_info "Created directories: shared, data, logs, sessions, backup"
 
 # Ensure proper permissions
-chmod 755 "$SNDBX_ROOT"
-chmod 755 "$SHARED_DIR" "$DATA_DIR" "$LOG_DIR" "$SESSIONS_DIR" "$BACKUP_DIR"
+chmod 750 "$SHARED_DIR" "$DATA_DIR" "$LOG_DIR" "$SESSIONS_DIR" "$BACKUP_DIR"
+chmod 700 "$DATA_DIR" "$SESSIONS_DIR"
 
 # Check if .env needs to be created
 if [ ! -f "${SNDBX_ROOT}/.env" ]; then
@@ -211,12 +211,32 @@ if [ ! -f "${SNDBX_ROOT}/.env" ]; then
         
         # Update SNDBX_ROOT in .env
         sed -i "s|^SNDBX_ROOT=.*|SNDBX_ROOT=${SNDBX_ROOT}|" "${SNDBX_ROOT}/.env"
+        python3 - "${SNDBX_ROOT}/.env" <<'PY'
+import secrets
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+lines = path.read_text(encoding="utf-8").splitlines()
+values = {
+    "ROOT_PASSWORD": secrets.token_urlsafe(24),
+    "MCP_TOKENS": secrets.token_hex(32),
+}
+output = []
+for line in lines:
+    key = line.split("=", 1)[0]
+    output.append(f"{key}={values[key]}" if key in values else line)
+path.write_text("\n".join(output) + "\n", encoding="utf-8")
+path.chmod(0o600)
+PY
         
         log_info "Created .env with SNDBX_ROOT set to $SNDBX_ROOT"
     else
         log_error ".env.example not found"
         exit 1
     fi
+
+    chmod 600 "${SNDBX_ROOT}/.env"
 fi
 
 # Load .env
@@ -395,6 +415,32 @@ install_backup_acl_helper() {
 }
 
 install_backup_acl_helper
+
+install_host_prepare_interface() {
+    if $USE_SYSTEM_SERVICE; then
+        if sudo install -d --owner root --group root --mode 0755 \
+            /usr/local/libexec/sndbx-host-helpers &&
+            sudo install --owner root --group root --mode 0755 \
+                "${SNDBX_ROOT}/host_prepare_helper.sh" \
+                /usr/local/libexec/sndbx-host-helper; then
+            local sudoers="/etc/sudoers.d/sndbx-host-helper"
+            printf '%s\n' \
+                "${SERVICE_USER} ALL=(root) NOPASSWD: /usr/local/libexec/sndbx-host-helper *" |
+                sudo tee "$sudoers" >/dev/null
+            sudo chmod 0440 "$sudoers"
+            if sudo visudo --check --file "$sudoers"; then
+                log_info "Installed reviewed host-preparation helper interface"
+            else
+                log_warn "Invalid host-helper sudoers rule; removing it"
+                sudo rm -f "$sudoers"
+            fi
+        else
+            log_warn "Could not install host-preparation helper interface"
+        fi
+    fi
+}
+
+install_host_prepare_interface
 
 # Enable service
 if $USE_SYSTEM_SERVICE; then

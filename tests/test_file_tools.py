@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from tools import ToolHandlers, READ_FILE_SCRIPT
+from tools import CAS_WRITE_FILE_SCRIPT, ToolHandlers, READ_FILE_SCRIPT
+from sandbox import DockerSandboxManager
 
 
 class RecordingManager:
@@ -17,11 +20,23 @@ class RecordingManager:
     def __init__(self) -> None:
         """Prepare an empty call record."""
         self.calls: list[tuple[list[str], str | None]] = []
+        self.output_limits: list[int | None] = []
         self.result = (True, "output")
 
-    def exec_argv(self, sandbox_id, argv, stdin_data=None, timeout=30, encoding="utf-8", errors="replace"):
+    def exec_argv(
+        self,
+        sandbox_id,
+        argv,
+        stdin_data=None,
+        timeout=30,
+        encoding="utf-8",
+        errors="replace",
+        max_output_bytes=None,
+    ):
         """Record the argv vector and the stdin payload."""
         self.calls.append((list(argv), stdin_data))
+        self.output_limits.append(max_output_bytes)
+        self.max_output_bytes = max_output_bytes
         return self.result
 
     def execute_command(self, sandbox_id, command):
@@ -118,6 +133,12 @@ class FileToolTests(unittest.TestCase):
         write_argv, write_stdin = self.manager.calls[1]
         self.assertEqual(write_argv[-1], "/root/a.txt")
         self.assertEqual(write_stdin, "new\nrest\n")
+        self.assertIn("flock -x 9", write_argv[2])
+        self.assertIn("exec 9>>", write_argv[2])
+        self.assertIn("/run/sndbx-patch-locks", write_argv[2])
+        self.assertIn('mv -f -- "$tmp" "$path"', write_argv[2])
+        self.assertNotIn('cat > "$2"', write_argv[2])
+        self.assertEqual(self.manager.output_limits[0], 4 * 1024 * 1024 + 1)
 
     def test_patch_file_needs_no_interpreter_in_the_guest(self) -> None:
         """Do not require python3 inside the guest."""
@@ -143,6 +164,53 @@ class FileToolTests(unittest.TestCase):
             {"path": "/root/a.txt"}, "missing-env", "token"
         ))
         self.assertIn("error", result)
+
+    def test_bounded_capture_terminates_an_unbounded_producer(self) -> None:
+        """Do not retain output beyond the requested host memory cap."""
+        process = subprocess.Popen(
+            ["/usr/bin/yes"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        output, returncode, exceeded = DockerSandboxManager._bounded_communicate(
+            process, None, 2, 32768
+        )
+        self.assertTrue(exceeded)
+        self.assertEqual(len(output), 32768)
+        self.assertNotEqual(returncode, 0)
+
+    def test_atomic_patch_uses_stable_lock_for_same_version_writes(self) -> None:
+        """Allow one of two stale writes while refusing the other."""
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "notes"
+            path.write_text("old\n", encoding="utf-8")
+            expected = hashlib.sha256(b"old\n").hexdigest()
+            command = ["sh", "-c", CAS_WRITE_FILE_SCRIPT, "sh", expected, str(path)]
+            environment = {
+                **os.environ,
+                "SNDBX_PATCH_LOCK_DIR": str(Path(work) / "locks"),
+            }
+            first = subprocess.Popen(
+                command, stdin=subprocess.PIPE, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=environment,
+            )
+            second = subprocess.Popen(
+                command, stdin=subprocess.PIPE, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=environment,
+            )
+            first.stdin.write("first\n")
+            second.stdin.write("second\n")
+            first.stdin.close()
+            second.stdin.close()
+            first.wait(timeout=5)
+            second.wait(timeout=5)
+            for process in (first, second):
+                process.stdout.close()
+                process.stderr.close()
+            self.assertEqual(
+                sorted((first.returncode, second.returncode)), [0, 1]
+            )
+            self.assertIn(path.read_text(encoding="utf-8"), {"first\n", "second\n"})
 
 
 class PublishedEndpointTests(unittest.TestCase):

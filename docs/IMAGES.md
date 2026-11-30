@@ -61,6 +61,8 @@ for one `local_image_id` (`src/backup.py:248`).
 The build context is always the image directory; the build-arg `APT_MIRROR`
 is passed so the Dockerfile can rewrite the guest's apt sources at build time
 (the default value in the Dockerfiles matches the manager's runtime mirror).
+All build, update and hook paths are resolved within the `images/` root;
+symlinked image directories and escaped identifiers are rejected.
 
 ### 2.2 The `full_update` guard chain
 
@@ -189,8 +191,19 @@ Only `langvm` and `aibusiness` implement it.
 |---|---|---|
 | Ownership repair | `find <home> -xdev … -exec chown <user>:<user> {} +`, pruning the read-only `.env` mount and external mounts. | all packaged images |
 | SSH setup | Write `authorized_keys` (mode 0600), generate an ed25519 host key into `/run/sshd`, write a derived `sshd_config`, validate with `sshd -t`, start if not running. | all packaged images |
+
+`host_prepare_helper_id` is host authority, not image authority. It is the
+exact ID of a root-owned, non-writable helper installed below
+`/usr/local/libexec/sndbx-host-helpers/`. sndbx invokes a separate root-owned
+dispatcher, never a script from a mutable image checkout. Existing
+`host_prepare_script` values are treated only as legacy helper IDs; if both
+keys are present they must match.
+
+For the bundled images, `ssh_keys_managed: true` makes `ssh_keys` the exact
+trusted key set. The image hook replaces the file (including revocation to an
+empty set) on every start, removes legacy share-based sync timers, and never
+accepts a key file from a writable exchange mount.
 | Service start | Start the guest's own daemons (socat bridges, Caddy, OpenClaw, …). | `mcp_toolbox_1`, `clawvm`, `open-webui`, `paperclip` |
-| Key sync timer | Install a systemd oneshot + timer that re-reads a key file from a shared mount every 30 s. | `default_sandbox_1` |
 | Capability report | Print the JSON capability line. | `langvm`, `aibusiness` |
 
 The `default_sandbox_1` hook is the reference implementation of the minimal

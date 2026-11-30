@@ -329,6 +329,18 @@
             type: "bool",
             description: "Let the image hook configure sshd",
           },
+          host_prepare_helper_id: {
+            type: "string",
+            description: "Exact identifier of an operator-installed root-owned host helper",
+          },
+          host_prepare_script: {
+            type: "string",
+            description: "Legacy alias for host_prepare_helper_id; no image-local script is executed",
+          },
+          ssh_keys_managed: {
+            type: "bool",
+            description: "Treat sandbox ssh_keys as the authoritative, exact root SSH key set",
+          },
           virtiofs_profile: {
             type: "string",
             description: "Optional virtiofs profile name",

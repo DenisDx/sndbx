@@ -32,12 +32,11 @@ Moreover, this allows running in one environment (and even on one physical compu
 ## Installation
 Follow the steps below on Ubuntu 22.04+.
 
-**Before starting the installer on a reachable host:** prepare a private
-`.env` and root configuration instead of using the example credentials.
-Set a unique Web UI password and MCP token, and update the matching
-`users.items[].token` as well as `mcp.auth.tokens`. Bind both listeners to
-loopback unless remote access is explicitly secured. The shipped sample
-environment binds them to all interfaces.
+On a clean install, `install.sh` creates a private `.env`, generates an
+independent Web UI password and MCP token, and keeps the listeners on
+loopback. Existing secrets are never replaced on rerun. The generated values
+are not printed; inspect `.env` as the administrator. Only bind externally
+after configuring appropriate network controls.
 
 ### 1. Install Prerequisites
 Install system packages required by sndbx and by the installation process.
@@ -381,9 +380,9 @@ service restart, Kata repair, system logs and backend MCP test requests require
 `all`. In backend proxy mode, leave the server URL blank to use the configured
 server and token. An explicit HTTP endpoint never inherits that token.
 
-MCP request logging masks `token` fields on new requests. It does not scrub
-existing files, command text, file contents or tool responses. Restrict access
-to logs and rotate credentials if previously logged tokens may have been read.
+MCP request logging is metadata-only by default. Full request and response
+payload capture requires the explicit `mcp_request_payload_logging` opt-in;
+even then, access to current and rotated logs must be restricted.
 
 ### 2. Get Sandbox Status
 
@@ -557,7 +556,7 @@ The `.env` file contains environment variables:
 - `LOG_WIPE_MAX_AGE`: Seconds of log history to keep (defaults to the period)
 - `MCP_REQUEST_LOG_MAX_MB`: Size cap for `logs/mcp_requests.jsonl` (`0` = no cap)
 - `MCP_PORT`: MCP server listen port (default: 30081)
-- `MCP_HOST`: MCP server bind address (default: 0.0.0.0)
+- `MCP_HOST`: MCP server bind address (clean-install default: 127.0.0.1)
 - `MCP_TOKENS`: Comma-separated authentication tokens
 - `SSH_SESSION_TTL`: SSH forwarder lifetime in seconds (`0` = keep until closed)
 
@@ -681,18 +680,19 @@ installation, enable it explicitly:
 INSTALL_BACKUP_ACL_HELPER=1 ./install.sh
 ```
 
-It installs a root-owned helper and a sudoers rule that permits only that
-helper for the service user. The scheduler uses `sudo -n` to invoke the helper
+It installs a root-owned helper and a narrow non-interactive sudo rule for the
+service user. The scheduler uses `sudo -n` to invoke the helper
 without a password prompt. The helper reads only the configured local image,
 writes only its configured backup directory, and maintains root-owned
-incremental snapshot state under `/var/lib/sndbx-backup/`. It never changes
+incremental snapshot state under `/var/lib/sndbx-backup/`, stages output in a
+root-only directory on the final filesystem, and atomically publishes
+completed root-owned archives. It never changes
 ACLs or permissions in the virtual-machine image. If provisioning is absent
 or fails, no archive is created and the error identifies the failed helper.
 
-Live backups are file-level, not application-consistent. The helper uses GNU
-tar's `--ignore-failed-read` so a file changed by a running VM does not discard
-the whole archive; a database that changes while read can be omitted or
-captured at an arbitrary point in time.
+Live backups are file-level, not application-consistent. A file read failure
+now fails the run and does not advance the snapshot or publish an archive;
+files changing during a live VM backup can therefore require a retry.
 
 Enable it in `config.json5`:
 

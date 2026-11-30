@@ -243,7 +243,7 @@ function containerActionTooltip(action, sandboxId) {
 
 function vmButtons(sandboxId) {
   const mk = (label, action) =>
-    `<button title="${escapeHtml(containerActionTooltip(action, sandboxId))}" onclick="runAction('${sandboxId}','${action}')">${label}</button>`;
+    `<button title="${escapeHtml(containerActionTooltip(action, sandboxId))}" data-sandbox-id="${escapeHtml(sandboxId)}" data-sandbox-action="${action}">${label}</button>`;
 
   return [
     mk("Start", "start"),
@@ -255,7 +255,7 @@ function vmButtons(sandboxId) {
 
 function sshButtons(sandboxId) {
   const mk = (label, action) =>
-    `<button title="${escapeHtml(containerActionTooltip(action, sandboxId))}" onclick="runAction('${sandboxId}','${action}')">${label}</button>`;
+    `<button title="${escapeHtml(containerActionTooltip(action, sandboxId))}" data-sandbox-id="${escapeHtml(sandboxId)}" data-sandbox-action="${action}">${label}</button>`;
 
   return [
     mk("Open SSH", "ssh_open"),
@@ -281,7 +281,7 @@ function imageActionTooltip(action, imageRef, imagePath) {
 
 function imageButtons(imageRef, imagePath, building) {
   const mk = (label, action) =>
-    `<button title="${escapeHtml(imageActionTooltip(action, imageRef, imagePath))}" onclick="runImageAction('${escapeHtml(imageRef)}','${action}')"${building ? " disabled" : ""}>${label}</button>`;
+    `<button title="${escapeHtml(imageActionTooltip(action, imageRef, imagePath))}" data-image-ref="${escapeHtml(imageRef)}" data-image-action="${action}"${building ? " disabled" : ""}>${label}</button>`;
   return [
     mk("Build", "build"),
     mk("Build --no-cache", "rebuild"),
@@ -312,13 +312,13 @@ function autoStartButton(sandboxId, enabled) {
   const title = enabled
     ? "Disable automatic start at sndbx startup.\nNo shell command. Saves run_at_startup=false in the root config.json5"
     : "Enable automatic start at sndbx startup.\nNo shell command. Saves run_at_startup=true in the root config.json5";
-  return `<button class="autostart ${stateClass}" title="${title}" onclick="runAction('${escapeHtml(sandboxId)}','${action}')">${label}</button>`;
+  return `<button class="autostart ${stateClass}" title="${escapeHtml(title)}" data-sandbox-id="${escapeHtml(sandboxId)}" data-sandbox-action="${action}">${label}</button>`;
 }
 
 function monitorSwitch(sandboxId, enabled) {
   const state = enabled ? "on" : "off";
   const label = enabled ? "On" : "Off";
-  return `<button class="monitor-switch ${state}" data-monitor-toggle="${escapeHtml(sandboxId)}" aria-pressed="${enabled ? "true" : "false"}" onclick="toggleMonitor('${escapeHtml(sandboxId)}')">${label}</button>`;
+  return `<button class="monitor-switch ${state}" data-monitor-toggle="${escapeHtml(sandboxId)}" aria-pressed="${enabled ? "true" : "false"}">${label}</button>`;
 }
 
 function buildMonitorRow(sandboxId) {
@@ -837,7 +837,29 @@ async function runAction(sandboxId, action) {
   setDashMessage((res.data && res.data.message) || "Action executed", true);
   await loadDashboard();
 }
-window.runAction = runAction;
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  if (button.dataset.monitorToggle !== undefined) {
+    toggleMonitor(button.dataset.monitorToggle);
+    return;
+  }
+  if (button.dataset.sandboxAction) {
+    runAction(button.dataset.sandboxId || "", button.dataset.sandboxAction);
+    return;
+  }
+  if (button.dataset.imageAction) {
+    runImageAction(button.dataset.imageRef || "", button.dataset.imageAction);
+    return;
+  }
+  if (button.dataset.page) {
+    showPage(button.dataset.page);
+    return;
+  }
+  if (button.dataset.mcpTemplate) {
+    mcpLoadTemplate(button.dataset.mcpTemplate);
+  }
+});
 
 async function runImageAction(imageRef, action) {
   const actionName = (action || "").toLowerCase();

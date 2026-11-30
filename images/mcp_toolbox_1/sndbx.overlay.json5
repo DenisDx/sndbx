@@ -13,21 +13,16 @@
         "disk_max": "${VM_DISK_MAX:-20G}",
         "network_traffic_max": "${VM_NETWORK_TRAFFIC_MAX:-100G}",
         "persistent": true,
+        "ssh_keys_managed": true,
         "ssh_keys": [
           "${MY_SSH_PUBLIC_KEY}"
         ],
         "shared_directories": [
           {
-            "host_path": "${SNDBX_ROOT}/shared/mcp_toolbox_1/.ssh",
-            "guest_path": "/root/.ssh",
-            "mount_type": "dir",
-            "permission": "rw"
-          },
-          {
             "host_path": "${SNDBX_ROOT}/shared/mcp_toolbox_1/shared",
             "guest_path": "/root/shared",
             "permission": "rw",
-            "host_mode": "0777"
+            "host_mode": "0750"
           }
         ],
         "port_bindings": [

@@ -6,6 +6,7 @@ Core operations: file read/write, command execution, SSH access
 import os
 import json
 import asyncio
+import hashlib
 from pathlib import Path
 from typing import Dict, Any, Optional
 
@@ -19,6 +20,29 @@ READ_FILE_SCRIPT = 'tail -n +{offset} < "$1"'
 READ_FILE_LIMIT_SCRIPT = "sed -n '{offset},{end}p;{end}q' < \"$1\""
 WRITE_FILE_SCRIPT = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
 READ_FILE_RAW_SCRIPT = 'cat -- "$1"'
+CAS_WRITE_FILE_SCRIPT = 'test "$(sha256sum -- "$2" | cut -d" " -f1)" = "$1" && mkdir -p -- "$(dirname -- "$2")" && cat > "$2"'
+MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_CAPTURE_BYTES = MAX_FILE_BYTES + 1
+ATOMIC_WRITE_FILE_SCRIPT = r'''set -eu
+path=$2
+expected=$1
+lock_dir=${SNDBX_PATCH_LOCK_DIR:-/run/sndbx-patch-locks}
+mkdir -p -m 0700 -- "$lock_dir"
+test -d "$lock_dir" && test ! -L "$lock_dir"
+lock_name=$(printf '%s' "$path" | sha256sum | cut -d" " -f1)
+exec 9>> "$lock_dir/$lock_name.lock"
+flock -x 9
+actual=$(sha256sum -- "$path" | cut -d" " -f1)
+test "$actual" = "$expected"
+directory=$(dirname -- "$path")
+tmp=$(mktemp "$directory/.sndbx-patch.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT HUP INT TERM
+chmod --reference="$path" "$tmp"
+cat > "$tmp"
+mv -f -- "$tmp" "$path"
+trap - EXIT HUP INT TERM
+'''
+CAS_WRITE_FILE_SCRIPT = ATOMIC_WRITE_FILE_SCRIPT
 
 
 TOOL_CATALOG = [
@@ -173,6 +197,21 @@ class ToolHandlers:
     def __init__(self, sandbox_manager, config):
         self.sandbox_manager = sandbox_manager
         self.config = config
+        self._sandbox_locks: dict[str, asyncio.Lock] = {}
+
+    async def _run_blocking(self, sandbox_id, function, *args):
+        """Run a manager call off-loop with shared per-sandbox serialization."""
+        lock = self._sandbox_locks.setdefault(sandbox_id, asyncio.Lock())
+        async with lock:
+            operation_lock = getattr(type(self.sandbox_manager), "operation_lock", None)
+
+            def invoke():
+                if operation_lock is None:
+                    return function(*args)
+                with operation_lock(self.sandbox_manager, sandbox_id):
+                    return function(*args)
+
+            return await asyncio.to_thread(invoke)
 
     async def tool_execute_command(self, params, envid, token):
         """
@@ -197,7 +236,9 @@ class ToolHandlers:
         if not sandbox_id:
             return {"error": f"No sandbox for envid {envid}"}
         logger.info("tool_execute_command sandbox=%s", sandbox_id)
-        success, output = self.sandbox_manager.execute_command(sandbox_id, command)
+        success, output = await self._run_blocking(
+            sandbox_id, self.sandbox_manager.execute_command, sandbox_id, command
+        )
         logger.info("tool_execute_command finished sandbox=%s success=%s", sandbox_id, success)
         return {"success": success, "output": output, "sandbox_id": sandbox_id}
 
@@ -246,7 +287,19 @@ class ToolHandlers:
         else:
             script = READ_FILE_SCRIPT.format(offset=offset + 1)
         argv = ["sh", "-c", script, "sh", path]
-        success, output = self.sandbox_manager.exec_argv(sandbox_id, argv)
+        success, output = await self._run_blocking(
+            sandbox_id,
+            self.sandbox_manager.exec_argv,
+            sandbox_id,
+            argv,
+            None,
+            30,
+            "utf-8",
+            "replace",
+            MAX_CAPTURE_BYTES,
+        )
+        if len(output.encode("utf-8", errors="replace")) > MAX_FILE_BYTES:
+            return {"error": f"read_file result exceeds {MAX_FILE_BYTES} bytes"}
         logger.info("tool_read_file finished sandbox=%s success=%s", sandbox_id, success)
 
         return {
@@ -283,7 +336,15 @@ class ToolHandlers:
             return {"error": f"No sandbox for envid {envid}"}
         logger.info("tool_write_file sandbox=%s path=%s bytes=%s", sandbox_id, path, len(str(content)))
         argv = ["sh", "-c", WRITE_FILE_SCRIPT, "sh", path]
-        success, output = self.sandbox_manager.exec_argv(sandbox_id, argv, stdin_data=str(content))
+        if len(str(content).encode("utf-8", errors="replace")) > MAX_FILE_BYTES:
+            return {"error": f"content exceeds {MAX_FILE_BYTES} bytes"}
+        success, output = await self._run_blocking(
+            sandbox_id,
+            self.sandbox_manager.exec_argv,
+            sandbox_id,
+            argv,
+            str(content),
+        )
         logger.info("tool_write_file finished sandbox=%s success=%s", sandbox_id, success)
         return {"success": success, "path": path, "sandbox_id": sandbox_id,
                 "message": "File written" if success else output}
@@ -309,7 +370,9 @@ class ToolHandlers:
         if not sandbox_id:
             return {"error": f"No sandbox for envid {envid}"}
         logger.info("tool_sandbox_status sandbox=%s", sandbox_id)
-        status = self.sandbox_manager.get_status(sandbox_id)
+        status = await self._run_blocking(
+            sandbox_id, self.sandbox_manager.get_status, sandbox_id
+        )
         return {"id": status.id, "running": status.running,
                 "container_id": status.container_id, "ip": status.ip, "error": status.error}
 
@@ -332,7 +395,9 @@ class ToolHandlers:
         if not sandbox_id:
             return {"error": f"No sandbox for envid {envid}"}
         logger.info("tool_sandbox_start sandbox=%s", sandbox_id)
-        success, output = self.sandbox_manager.start_sandbox(sandbox_id)
+        success, output = await self._run_blocking(
+            sandbox_id, self.sandbox_manager.start_sandbox, sandbox_id
+        )
         return {"success": success, "message": output, "sandbox_id": sandbox_id}
 
     async def tool_sandbox_stop(self, params, envid, token):
@@ -354,7 +419,9 @@ class ToolHandlers:
         if not sandbox_id:
             return {"error": f"No sandbox for envid {envid}"}
         logger.info("tool_sandbox_stop sandbox=%s", sandbox_id)
-        success, output = self.sandbox_manager.stop_sandbox(sandbox_id)
+        success, output = await self._run_blocking(
+            sandbox_id, self.sandbox_manager.stop_sandbox, sandbox_id
+        )
         return {"success": success, "message": output, "sandbox_id": sandbox_id}
 
     async def tool_mcp_proxy_call(self, params, envid, token):
@@ -414,9 +481,16 @@ class ToolHandlers:
             return {"success": False,
                     "error": "Selected mcp_binding has no valid vm_port"}
 
-        endpoint = self.sandbox_manager.published_endpoint(sandbox_id, vm_port)
+        endpoint = await self._run_blocking(
+            sandbox_id,
+            self.sandbox_manager.published_endpoint,
+            sandbox_id,
+            vm_port,
+        )
         if endpoint is None:
-            container_ip = self.sandbox_manager.get_container_ip(sandbox_id)
+            container_ip = await self._run_blocking(
+                sandbox_id, self.sandbox_manager.get_container_ip, sandbox_id
+            )
             if not container_ip:
                 return {"success": False,
                         "error": f"Could not determine how to reach guest port {vm_port}"}
@@ -438,7 +512,9 @@ class ToolHandlers:
         except (TypeError, ValueError):
             request_timeout = 0.0
         if request_timeout > 0:
-            read_timeout = request_timeout
+            read_timeout = min(request_timeout, 120.0)
+        startup_timeout = min(max(startup_timeout, 0.1), 60.0)
+        read_timeout = min(max(read_timeout, 0.1), 120.0)
 
         client = VmMcpClient(
             endpoint[0],
@@ -495,14 +571,21 @@ class ToolHandlers:
         except ValueError as error:
             return {"error": str(error)}
 
-        read_ok, content = self.sandbox_manager.exec_argv(
+        read_ok, content = await self._run_blocking(
+            sandbox_id,
+            self.sandbox_manager.exec_argv,
             sandbox_id,
             ["sh", "-c", READ_FILE_RAW_SCRIPT, "sh", file_path],
-            encoding=encoding,
-            errors=errors,
+            None,
+            30,
+            encoding,
+            errors,
+            MAX_CAPTURE_BYTES,
         )
         if not read_ok:
             return {"success": False, "message": content.strip() or "Could not read the file"}
+        if len(content.encode(encoding, errors="replace")) > MAX_FILE_BYTES:
+            return {"success": False, "message": f"file exceeds {MAX_FILE_BYTES} bytes"}
         if search_text not in content:
             return {
                 "success": False,
@@ -512,13 +595,21 @@ class ToolHandlers:
             }
 
         patched = content.replace(search_text, replace_text, 1)
-        write_ok, write_output = self.sandbox_manager.exec_argv(
+        if len(patched.encode(encoding, errors="replace")) > MAX_FILE_BYTES:
+            return {"success": False, "message": f"patched file exceeds {MAX_FILE_BYTES} bytes"}
+        expected_hash = hashlib.sha256(content.encode(encoding, errors=errors)).hexdigest()
+        write_ok, write_output = await self._run_blocking(
             sandbox_id,
-            ["sh", "-c", WRITE_FILE_SCRIPT, "sh", file_path],
-            stdin_data=patched,
-            encoding=encoding,
-            errors=errors,
+            self.sandbox_manager.exec_argv,
+            sandbox_id,
+            ["sh", "-c", CAS_WRITE_FILE_SCRIPT, "sh", expected_hash, file_path],
+            patched,
+            30,
+            encoding,
+            errors,
         )
+        if not write_ok and not write_output.strip():
+            write_output = "file changed while the patch was being prepared"
         logger.info("tool_patch_file finished sandbox=%s success=%s", sandbox_id, write_ok)
 
         return {

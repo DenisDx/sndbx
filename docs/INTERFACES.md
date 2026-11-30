@@ -24,7 +24,7 @@ consumes.
 
 | Property | Value |
 |---|---|
-| Bind | `mcp.bind` (default `0.0.0.0`) |
+| Bind | `mcp.bind` (install default `127.0.0.1`) |
 | Port | `mcp.port` (default `30081`) |
 | Server | aiohttp `AppRunner` / `TCPSite` |
 | CORS | `Access-Control-Allow-Origin` echoes the request `Origin`, or `*`; `GET,POST,OPTIONS`; `Content-Type,Authorization,Accept,X-MCP-Stream` |
@@ -41,7 +41,7 @@ consumes.
 
 All `POST` endpoints accept either a single JSON-RPC object or an array of
 objects. When `Content-Type` is not `application/json`, the body is parsed as
-NDJSON (one JSON object per line).
+NDJSON (one JSON object per line). Request bodies are limited to 1 MiB.
 
 **Streaming.** A response is streamed as SSE when any of the following holds:
 
@@ -120,7 +120,7 @@ All tools take their arguments under `params.arguments` when called via
 | Tool | Arguments | Result |
 |---|---|---|
 | `execute_command` | `command` (string, required) | `{success, output, sandbox_id}` |
-| `read_file` | `path` (required), `offset` (int, default 0), `limit` (int, default unlimited) | `{success, content, path, sandbox_id}` |
+| `read_file` | `path` (required), `offset` (int, default 0), `limit` (int, default unlimited; result cap 4 MiB) | `{success, content, path, sandbox_id}` |
 | `write_file` | `path` (required), `content` (required) | `{success, path, sandbox_id, message}` |
 | `patch_file` | `file_path` (required), `patch_content` (required), `encoding` (default `utf-8`), `errors` (default `strict`) | `{success, message, file_path, sandbox_id}` |
 | `sandbox_status` | — | `{id, running, container_id, ip, error}` |
@@ -149,7 +149,7 @@ argument vector:
 |---|---|---|
 | `read_file` | `sh -c <line-window script> sh <path>`; `tail` to EOF, `sed` for a bounded range, `head` for a zero limit | — |
 | `write_file` | `sh -c 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"' sh <path>` | the file content |
-| `patch_file` | `sh -c 'cat -- "$1"' sh <path>` then `sh -c 'mkdir -p … && cat > "$1"' sh <path>` | the patched file content |
+| `patch_file` | `cat <path>`, then a hash-checked conditional `cat > <path>` | the patched file content |
 
 Consequences:
 
@@ -164,7 +164,9 @@ Consequences:
   through `cat`, the replacement is applied on the host, and the result is
   written back through `cat`. Only `sh`, `cat`, `mkdir`, `dirname`, `tail` and
   `head` are required in the guest.
-- `patch_file` reports a clear error when the search text is not found.
+- `patch_file` reports a clear error when the search text is not found. Files
+  and replacements are capped at 4 MiB; the guest-side hash check rejects a
+  file changed after the read, so the patch cannot overwrite a concurrent edit.
 
 ### 1.6 Proxying to a VM-side MCP backend
 
@@ -188,8 +190,10 @@ container IP and the guest port are used. A wildcard `bind_host` resolves to
 token to the forwarded request.
 
 **Timeouts.** `startup_timeout_sec` bounds the connect and the handshake;
-`read_timeout_sec` bounds the call. A `timeout_sec` argument overrides the
-read timeout for one call.
+`read_timeout_sec` is a total call deadline (capped at 120 s), not a timeout
+renewed per received line. A `timeout_sec` argument overrides the read
+timeout for one call. Messages are capped at 1 MiB and responses must match
+the request id; notifications and unrelated responses are ignored.
 
 **Wire protocol.** TCP with newline-delimited JSON and a mandatory handshake
 on every connection:
@@ -204,6 +208,11 @@ server → {"jsonrpc":"2.0","id":1,"result":{"tools":[…]}}
 
 The tool returns `{"success": true, "response": <backend response>}`;
 transport and protocol failures return `{"success": false, "error": "<message>"}`.
+
+Legacy SSE session ids are single-owner streams: duplicates are rejected, at
+most 256 streams are retained, and each bounded queue holds 32 replies.
+`/messages` must use the same peer and authorization value as the owning SSE
+connection; unknown or foreign sessions return an explicit failure.
 
 ### 1.7 Response envelope
 
@@ -261,26 +270,29 @@ curl -X POST 'http://127.0.0.1:30081/messages?session_id=demo-session' \
 `GET /sse` emits `event: ready` with the session id, then `event: message`
 for each forwarded result, and `event: ping` every 20 s of inactivity.
 `POST /messages` always returns the JSON-RPC result in the HTTP body and
-additionally forwards it to the SSE channel when the session id matches.
+forwards it only to the matching peer/authenticated SSE owner.
 
 ### 1.9 Request log
 
-When `logging.log_mcp_requests` is true, every request and response is
-appended to `logs/mcp_requests.jsonl`:
+When `logging.log_mcp_requests` is true, request and response metadata is
+appended to `logs/mcp_requests.jsonl`. Full payload capture is disabled until
+`logging.mcp_request_payload_logging` is explicitly enabled:
 
 ```json
 {"type": "request", "ts": "2026-10-22T12:00:00.000000+00:00", "data": { … }}
 {"type": "response", "ts": "2026-10-22T12:00:00.001000+00:00", "data": { … }}
 ```
 
-Request fields named `token` are masked, including nested proxy requests.
-This is not general secret detection: command text, file contents and tool
-responses can be sensitive. Restrict access to current and rotated logs.
+In opt-in payload mode, fields named `token` are masked, including nested proxy
+requests. This is not general secret detection: command text, file contents
+and tool responses can be sensitive. Restrict access to current and rotated
+logs.
 
 The file is line-buffered. `logging.mcp_request_log_max_mb` (default 64, `0`
 disables) caps its size: when the cap is reached the file is renamed to
 `mcp_requests.jsonl.1` and a fresh one is started. The age-based wipe
-(`logging.wipe_period` / `wipe_max_age`) also applies to this file.
+(`logging.wipe_period` / `wipe_max_age`) also applies to both active and
+rotated request logs. Writers, rotation and retention share a lock.
 
 ---
 

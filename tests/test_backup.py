@@ -406,6 +406,39 @@ class BackupManagerRunTests(unittest.TestCase):
             self.assertIn("verify backup helper archive", result.message)
             self.assertFalse((root / "backup/demo/demo.chain.json").exists())
 
+    def test_pending_direct_generation_resumes_before_selection(self) -> None:
+        """Publish a completed archive/snapshot pair interrupted at the split."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backup_dir = root / "backup/demo"
+            backup_dir.mkdir(parents=True)
+            manager = BackupManager(
+                {"root": str(root), "sandboxes": {"items": {}}}, str(root), Mock()
+            )
+            job = Mock(local_image_id="demo", backup_dir=backup_dir)
+            archive_name = "demo-2026-10-10T110000.000Z-full.tar.gz"
+            temp_path = backup_dir / f"{archive_name}.tmp"
+            work_snapshot = backup_dir / ".demo.snar.work"
+            temp_path.write_bytes(b"archive")
+            work_snapshot.write_bytes(b"snapshot")
+            (backup_dir / ".demo.pending.json").write_text(json.dumps({
+                "archive": archive_name,
+                "archive_type": "full",
+                "temp": temp_path.name,
+                "work_snapshot": work_snapshot.name,
+            }))
+
+            self.assertIsNone(manager._recover_pending_direct_generation(job))
+            self.assertTrue((backup_dir / archive_name).is_file())
+            self.assertTrue((backup_dir / "demo.snar").is_file())
+            self.assertFalse((backup_dir / ".demo.pending.json").exists())
+            self.assertIn(
+                archive_name,
+                json.loads(
+                    (backup_dir / "demo.chain.json").read_text(encoding="utf-8")
+                )["archives"],
+            )
+
     def test_run_for_unknown_sandbox_returns_error(self) -> None:
         """Return a structured failure for an unknown sandbox id."""
         manager = BackupManager(

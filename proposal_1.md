@@ -1,6 +1,6 @@
 # Host control and data integrity: audit follow-up
 
-Status: draft
+Status: in_progress
 
 ## Scope and requirements
 
@@ -40,3 +40,35 @@ restore archives, audit third-party dependencies, or modify independent image
 repositories. The separate historical `[TBD]` in
 [proposal_clawvm.md, line 348](proposal_clawvm.md#8-tbd) records image-design
 questions and their discussion; it is not an approval to change that proposal.
+
+## Implementation progress and verified results
+
+All ten implementation rows have code and focused unit/static regressions.
+The implemented boundaries are:
+
+- A1/A6: root-controlled same-filesystem staging, atomic publication, strict
+  read failures, chain validation and cancellable bounded subprocesses.
+- A2/A3/A5: authoritative per-sandbox key sets, private generated first-run
+  secrets, loopback listeners and reviewed root-owned host helpers only.
+- A4: process-start and argv identity checks, bounded owned-process termination
+  and atomic private allocation state.
+- A7/A8: coordinated listener startup, off-loop serialized manager calls,
+  shared retention/rotation locking and metadata-only request logs by default.
+- A9/A10: bounded/correlated transports, hash-checked bounded patches and
+  data attributes with event listeners instead of inline JavaScript.
+
+Verified on 2026-11-30 in the checkout:
+
+- Python compilation: `venv/bin/python -m py_compile src/*.py
+  images/default_sandbox_1/app.py` — pass.
+- Focused audit regressions:
+  `tests.test_audit_hardening` — 13 pass.
+- Full suite: `PYTHONPATH=src venv/bin/python -m unittest discover -s tests -p
+  'test_*.py'` — pass, one expected skip, after rerun for this revision.
+
+Not safely run from this session: disposable-host restore and root-helper
+ownership/sentinel checks, clean installer/systemd end-to-end checks,
+Docker/Kata host-preparation policy checks, VM cross-credential revocation,
+browser punctuation-ID interaction tests, and live listener-bind/backpressure
+checks. These retain their original acceptance criteria and require an
+isolated host/operator approval.

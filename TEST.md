@@ -143,6 +143,16 @@ PYTHONPATH=src venv/bin/python -m unittest \
   tests.test_frontend_assets -v
 ```
 
+Focused hardening regressions for the A1–A10 audit assignments:
+
+```bash
+PYTHONPATH=src venv/bin/python -m unittest tests.test_audit_hardening -v
+```
+
+Live backup-helper publication, clean installer issuance, Docker/Kata
+listener failure, and VM SSH-key revocation still require an isolated host;
+do not substitute the local unit fakes for a production acceptance run.
+
 Focused runtime monitoring suite:
 
 ```bash

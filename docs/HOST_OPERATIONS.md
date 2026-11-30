@@ -151,7 +151,11 @@ Brings the checkout to a running service.
     line; the user variant does not.
 12. **Backup ACL helper (optional).** Enabled by `INSTALL_BACKUP_ACL_HELPER=1`
     or an interactive `y/N` prompt. Any other non-empty value is a hard error.
-13. **Enable and start.** `systemctl enable --now sndbx` (system or user
+13. **Host preparation interface.** A system-service install provisions the
+    root-owned `/usr/local/libexec/sndbx-host-helper` dispatcher, its
+    protected helper directory, and an exact-dispatch sudoers rule. It does
+    not install image-provided helpers.
+14. **Enable and start.** `systemctl enable --now sndbx` (system or user
     scope). A failed start is a **warning**, not an error.
 
 **Idempotency.** Mostly. The config-template overwrite and the UFW prompt are
@@ -400,15 +404,16 @@ Requires root and exactly one argument.
 
 **Steps.**
 
-1. Resolve `images/` and `backup/` under the checkout; create `backup/` with
-   mode `0750` if absent. Both must exist afterwards.
+1. Resolve `images/` and `backup/` under the checkout. `backup/` is root-owned,
+   group-readable and mode `0750`; the service account cannot rename final
+   artifacts.
 2. `install -d` `/usr/local/libexec` and `/etc/sndbx-backup-helper` (root,
    0755).
 3. Install `prepare_backup_permissions.sh` as
    `/usr/local/libexec/sndbx-backup-helper` (root, 0755).
-4. Write four root-owned configuration files (0644) in
+4. Write five root-owned configuration files (0644) in
    `/etc/sndbx-backup-helper/`: `images-root`, `backup-root`, `state-root`
-   (`/var/lib/sndbx-backup`) and `service-uid`.
+   (`/var/lib/sndbx-backup`), `service-uid` and `service-gid`.
 5. `install -d /var/lib/sndbx-backup` (root, 0700) — the root-only state
    directory for `.snar` snapshots and lock files.
 6. Write `/etc/sudoers.d/sndbx-backup-helper` (0440):
@@ -438,18 +443,21 @@ matching argument 2.
 
 1. `source_dir = realpath <images-root>/<image-id>` — must exist, must not be
    a symlink, must be under `images-root`.
-2. `backup_dir = <backup-root>/<image-id>` — created with
-   `install -d --owner <uid> --group <uid> --mode 0750`, then re-validated.
+2. `backup_dir = <backup-root>/<image-id>` — created root-owned and
+   service-group-readable (`0750`), then re-validated.
 3. `state_dir = <state-root>/<image-id>` — root-owned, 0700. A `flock` on
    `backup.lock` provides per-image mutual exclusion.
-4. Delete stale `.<image-id>.tar.*` temporary archives.
+4. Create a root-only `.staging/<image-id>` directory on the final filesystem.
 5. Incremental mode requires the root-owned `<image-id>.snar` snapshot;
    full mode starts without one.
-6. `tar --create --gzip --ignore-failed-read --listed-incremental=<work.snar>
-   --file=<temp> --directory <dirname(source_dir)> <basename(source_dir)>` —
-   the archive is relative to the parent, so it contains `<image-id>/…`.
-7. `mv` the temporary archive into `backup_dir` and the working snapshot into
-   `state_dir`; `chown <uid>:<uid>`, `chmod 0640` the archive.
+6. Pin the opened source directory through a `/proc/<pid>/fd` reference before
+   tar starts, so replacing or symlinking the mutable image pathname cannot
+   redirect the archive outside `images/`. The tar transform restores the
+   `<image-id>/…` archive prefix.
+7. Record a root-only pending generation, publish the completed archive with
+   a same-filesystem atomic `mv`, then promote its snapshot. On the next run,
+   pending generations are resumed before new work; failed or partial reads
+   publish nothing.
 
 **Safety properties.**
 
@@ -457,9 +465,29 @@ matching argument 2.
 - Writes only the configured backup directory and the root-only state
   directory.
 - Never modifies ACLs or permissions inside the image.
-- `--ignore-failed-read` tolerates files mutated by a running VM.
-- A `trap` removes the temporary snapshot and archive on failure; the live
-  snapshot is advanced only after a successful `mv`.
+- A read failure is terminal: no archive or metadata is advanced.
+- A `trap` removes temporary files. Once publication starts, the pending
+  generation is the recovery record for both archive and snapshot.
+
+## 5.4 Approved host-preparation helpers
+
+`host_prepare_helper_id` selects an exact helper name below the
+root-owned `/usr/local/libexec/sndbx-host-helpers/` directory. `install.sh`
+installs a root-owned dispatcher and sudoers rule for that dispatcher, but it
+deliberately does not copy scripts from image checkouts.
+
+For an image-local `host_prepare_script` used by an older release:
+
+1. Review the script and its complete action set; do not copy it automatically.
+2. Install the approved version as
+   `/usr/local/libexec/sndbx-host-helpers/<helper-id>`, owned by `root:root`,
+   executable, and not group/world writable.
+3. Set `host_prepare_helper_id: "<helper-id>"` in the sandbox config and remove
+   `host_prepare_script`.
+
+During migration, the old key is interpreted strictly as an exact helper ID,
+never as an image path. Nested paths, mutable image files and missing
+root-owned helpers fail closed.
 
 ## 6. The backup scheduler at runtime
 
@@ -523,6 +551,9 @@ included. Losing one archive breaks the chain from that point on.
 | `/etc/sndbx-backup-helper/*` | `install_backup_acl_helper.sh` | — |
 | `/etc/sudoers.d/sndbx-backup-helper` | `install_backup_acl_helper.sh` | — |
 | `/var/lib/sndbx-backup/` | `install_backup_acl_helper.sh` | — |
+| `/usr/local/libexec/sndbx-host-helper` | `install.sh` | — |
+| `/usr/local/libexec/sndbx-host-helpers/` | `install.sh` + operator | — |
+| `/etc/sudoers.d/sndbx-host-helper` | `install.sh` | — |
 | `/var/cache/sndbx-kata-acl/` | `install_kata_acl.sh` | — (cache is reused) |
 | `/etc/apt/sources.list` (+ `.sndbx-backup`) | `install_prerequisites.sh --apt_mirror` | restored by the script |
 | Docker network `sndbx-net` | `install.sh` | `uninstall.sh` (optional) |
