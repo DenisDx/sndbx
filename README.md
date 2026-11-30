@@ -1,7 +1,9 @@
 # sndbx
 
 ## Short Description
-sndbx is a safe and isolated sandbox platform with MCP access. It uses Docker + Kata + Firecracker to provide VM-like execution environments, CLI access, file operations, and management through Web UI and MCP tools.
+sndbx uses Docker and Kata Containers to provide VM-isolated execution, file
+operations and management through a Web UI and MCP tools. Kata defaults to
+QEMU in the shipped configuration; Firecracker is optional.
 
 sndbx is a part of an ecosystem that enables the construction of hybrid multi-agent AI systems, but can also be used autonomously
 
@@ -19,12 +21,23 @@ As part of an automated multi-agent system ( e.g., OpenClaw or Aidir :-) ) provi
 Using this system, you can easily provide each agent with its own (or shared) sandbox, in which it will have full root access (but you may limit it if needed). Restrictions can be imposed at the virtual machine level, such as maximum used disk space, CPU load, and so on.
 Non-persistent machines can be used, meaning that after finishing work, the virtual machine will return to its fresh state.
 
-The use of individual per-agent virtual environments partially solves the problem of promt injection, which is important for externally open systems (such as colloc) - the system will be able to perform complex operations up to the development and execution of program code, work with files, etc. - but even if the user convinces the system to execute the `sudo rm -rf /` command, after the conversation with him ends, everything will return to its original state.
+Separate VMs limit the impact of an agent acting on an untrusted request;
+they do not prevent prompt injection or undo writes to shared mounts. A
+non-persistent VM discards its writable container layer on successful stop
+and removal, not when a conversation ends. Changes to bind mounts and
+volumes survive. Do not mount data the agent should not be able to modify.
 
 Moreover, this allows running in one environment (and even on one physical computer) multiple independent multi-agent systems - "work groups", each of whose "employees" has their own computer, their own files, can work with shared files, etc.
 
 ## Installation
 Follow the steps below on Ubuntu 22.04+.
+
+**Before starting the installer on a reachable host:** prepare a private
+`.env` and root configuration instead of using the example credentials.
+Set a unique Web UI password and MCP token, and update the matching
+`users.items[].token` as well as `mcp.auth.tokens`. Bind both listeners to
+loopback unless remote access is explicitly secured. The shipped sample
+environment binds them to all interfaces.
 
 ### 1. Install Prerequisites
 Install system packages required by sndbx and by the installation process.
@@ -362,6 +375,16 @@ Console transport:
 - Runtime: PTY bridge to `docker exec -i sndbx-<sandbox_id> bash`
 - Access: the session must carry the `all` permission; a read-only viewer
   session is refused with close code 4001
+
+Read-only viewers can inspect status and monitoring. Sandbox/image actions,
+service restart, Kata repair, system logs and backend MCP test requests require
+`all`. In backend proxy mode, leave the server URL blank to use the configured
+server and token. An explicit HTTP endpoint never inherits that token.
+
+MCP request logging masks `token` fields on new requests. It does not scrub
+existing files, command text, file contents or tool responses. Restrict access
+to logs and rotate credentials if previously logged tokens may have been read.
+
 ### 2. Get Sandbox Status
 
 Check if a sandbox is running:
@@ -817,5 +840,5 @@ Still on the roadmap:
 - Per-VM network policy and disk quotas
 - A container image registry integration
 
-`SPEC_NEW.md` and the documents under `docs/` describe the current
-architecture in detail.
+See the [architecture guide](ARCHITECTURE.md), [roadmap](ROADMAP.md) and
+[document catalog](DOCUMENTS.md) for details.

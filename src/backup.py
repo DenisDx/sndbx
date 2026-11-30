@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import shutil
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -289,9 +290,6 @@ class BackupManager:
 
         self._jobs = new_jobs
         self._shared_sandboxes = new_shared
-        for sandbox_id in list(self._running):
-            if sandbox_id not in self._jobs:
-                self._running.pop(sandbox_id, None)
 
     @property
     def shared_sandboxes(self) -> Dict[str, List[str]]:
@@ -481,6 +479,17 @@ class BackupManager:
                 archive_basename,
             )
             duration = time.monotonic() - started
+            size = 0
+            if helper_error is None:
+                try:
+                    archive = final_path.lstat()
+                except OSError as error:
+                    helper_error = f"could not verify backup helper archive: {error}"
+                else:
+                    if not stat.S_ISREG(archive.st_mode) or archive.st_size == 0:
+                        helper_error = "backup helper did not publish a nonempty regular archive"
+                    else:
+                        size = archive.st_size
             if helper_error is not None:
                 return BackupResult(
                     archive_type=archive_type,
@@ -492,7 +501,6 @@ class BackupManager:
                     message=helper_error,
                 )
             self._update_chain_metadata(job, final_path, archive_type)
-            size = final_path.stat().st_size if final_path.exists() else 0
             return BackupResult(
                 archive_type=archive_type,
                 archive_path=final_path,

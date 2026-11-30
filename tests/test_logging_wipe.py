@@ -22,7 +22,7 @@ class LogWipeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.logs = Path(self.temp.name)
-        self.now = datetime(2026, 10, 23, 12, 0, 0, tzinfo=timezone.utc)
+        self.now = datetime.now(timezone.utc)
 
     def tearDown(self) -> None:
         self.temp.cleanup()

@@ -1,5 +1,9 @@
 # Parallel Kata ACL Runtime
 
+Host maintenance commands and recorded canary results. Use an isolated test
+host for migration and canaries; see [Host operations](docs/HOST_OPERATIONS.md)
+for their effects and [TEST.md](TEST.md) for the test protocol.
+
 ## Purpose
 
 This setup installs Kata 4.1.0 as a separate Docker runtime named `kata-acl`.

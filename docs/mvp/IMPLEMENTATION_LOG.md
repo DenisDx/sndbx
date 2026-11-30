@@ -1,11 +1,14 @@
+# sndbx MVP delivery record
+
+Historical snapshot of the first delivery, including the original examples
+and limitations. For supported behavior see the [README](../../README.md).
+
 - **`src/app.py`**: Main application that orchestrates all services (MCP server, Web UI, VM management)
 
 ### 4.5. Service Management
 - **`install.sh`**: Creates systemd service file (sndbx.service) and enables auto-start
 - **`uninstall.sh`**: Removes systemd service and optionally cleans up installation
 - Service runs as normal user with venv isolation
-# sndbx MVP Summary
-
 ## What's Implemented
 
 ### 1. Configuration System

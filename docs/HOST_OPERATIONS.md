@@ -1,6 +1,6 @@
 # sndbx — Host Operations
 
-> Part of the sndbx specification. See [`../SPEC_NEW.md`](../SPEC_NEW.md) for
+> Companion to the [sndbx specification](../SPEC.md). See [ARCHITECTURE.md](../ARCHITECTURE.md) for
 > the architecture and [`../README.md`](../README.md) for the end-user
 > installation walkthrough. This document describes what the host-side tooling
 > does, what it changes, and how it fails.
@@ -370,7 +370,7 @@ read-only; the assertions check the container's runtime, the host
 `system.posix_acl_access` xattr (`getfattr -e hex`), the default ACL
 (`getfacl -cpn`) and actual access as UID 1002 (`docker exec --user 1002:1002`).
 
-**Recorded outcome** (`_kata_acl_install.md`): the full-stack canary
+**Recorded outcome** ([commands.md](../commands.md)): the full-stack canary
 **failed** — the guest reported `Operation not supported` for
 `system.posix_acl_access` — because `--announce-submounts` breaks host POSIX
 ACL propagation. The `--no-announce-submounts` variant **passed** twice. The

@@ -329,7 +329,8 @@ class MCPClient:
 
     def _url(self) -> str:
         """Build MCP HTTP endpoint URL."""
-        return f"http://{self.host}:{self.port}/mcp"
+        host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        return f"http://{host}:{self.port}/mcp"
 
     async def _post(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Send one MCP JSON-RPC request via HTTP POST."""
@@ -340,7 +341,9 @@ class MCPClient:
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(self._url(), json=payload, headers=headers) as response:
+                async with session.post(self._url(), json=payload, headers=headers, allow_redirects=False) as response:
+                    if 300 <= response.status < 400:
+                        return {"error": f"MCP endpoint returned redirect (HTTP {response.status})"}
                     data = await response.json(content_type=None)
                     if response.status >= 400 and not isinstance(data, dict):
                         return {"error": f"HTTP {response.status}", "response": data}
@@ -633,15 +636,19 @@ class WebUIServer:
         """Resolve MCP target from UI URL override or fallback config."""
         cfg_host, cfg_port, cfg_token = self._mcp_config_target()
 
-        token = (token_override or "").strip() or cfg_token
+        token = (token_override or "").strip()
         raw = (server_url or "").strip()
         if not raw:
-            return cfg_host, cfg_port, token, None
+            return cfg_host, cfg_port, token or cfg_token, None
 
-        # Accept both full URLs and plain host:port values.
-        parsed = urlparse(raw if "://" in raw else f"tcp://{raw}")
-        host = (parsed.hostname or "").strip()
-        port = parsed.port
+        try:
+            parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+            host = (parsed.hostname or "").strip()
+            port = parsed.port
+        except ValueError:
+            return "", 0, "", "server_url must include a valid host and port"
+        if parsed.scheme != "http" or parsed.username is not None or parsed.password is not None:
+            return "", 0, "", "Use an HTTP MCP endpoint without URL credentials"
 
         if not host or not port:
             return "", 0, "", "server_url must include host and port"
@@ -877,9 +884,14 @@ class WebUIServer:
 
         frontend_dir = self.root_dir / "src" / "webui" / "frontend"
 
+        async def require_admin(session: Dict[str, Any] = Depends(self._require_session)) -> Dict[str, Any]:
+            """Return the authenticated session for a privileged action or raise HTTP 403."""
+            if "all" not in (session.get("permissions") or []):
+                raise HTTPException(status_code=403, detail="Full permissions required")
+            return session
+
         @app.post("/api/auth/login")
         async def login(request: Request, response: Response):
-            self.sessions.cleanup_expired()
             body = await request.json()
             login_val = str(body.get("login", ""))
             password_val = str(body.get("password", ""))
@@ -948,7 +960,7 @@ class WebUIServer:
         async def image_action(
             image_ref: str,
             body: ActionRequest,
-            session: Dict[str, Any] = Depends(self._require_session),
+            session: Dict[str, Any] = Depends(require_admin),
         ):
             action = body.action.strip().lower()
             if action == "build":
@@ -969,7 +981,7 @@ class WebUIServer:
         async def sandbox_action(
             sandbox_id: str,
             body: ActionRequest,
-            session: Dict[str, Any] = Depends(self._require_session),
+            session: Dict[str, Any] = Depends(require_admin),
         ):
             action = body.action.strip().lower()
 
@@ -981,8 +993,6 @@ class WebUIServer:
 
             if action == "start":
                 ok, out = self.sandbox_manager.start_sandbox(sandbox_id)
-                if not ok:
-                    ok, out = self.sandbox_manager.create_sandbox(sandbox_id)
                 return {"ok": ok, "message": out}
 
             if action == "stop":
@@ -1033,17 +1043,17 @@ class WebUIServer:
             raise HTTPException(status_code=400, detail="Unknown action")
 
         @app.post("/api/service/restart")
-        async def service_restart(session: Dict[str, Any] = Depends(self._require_session)):
+        async def service_restart(session: Dict[str, Any] = Depends(require_admin)):
             self._mark_restarting()
             asyncio.create_task(self._restart_service_soon())
             return {"ok": True, "message": "Service restart scheduled"}
 
         @app.get("/api/system-log")
-        async def system_log(lines: int = 200, session: Dict[str, Any] = Depends(self._require_session)):
+        async def system_log(lines: int = 200, session: Dict[str, Any] = Depends(require_admin)):
             return self._read_system_log(lines)
 
         @app.post("/api/runtime/kata/repair")
-        async def repair_kata_runtime(session: Dict[str, Any] = Depends(self._require_session)):
+        async def repair_kata_runtime(session: Dict[str, Any] = Depends(require_admin)):
             return self._repair_kata_runtime()
 
         def _ensure_sandbox_running(sandbox_id: str) -> bool:
@@ -1217,7 +1227,7 @@ class WebUIServer:
             return await client.get_tools()
 
         @app.post("/api/mcp/tools")
-        async def mcp_get_tools_proxy(body: MCPToolsRequest, session: Dict[str, Any] = Depends(self._require_session)):
+        async def mcp_get_tools_proxy(body: MCPToolsRequest, session: Dict[str, Any] = Depends(require_admin)):
             host, port, token, error = self._resolve_mcp_target(body.server_url, body.token)
             if error:
                 return {"error": error}
@@ -1226,7 +1236,7 @@ class WebUIServer:
             return await client.get_tools()
 
         @app.post("/api/mcp/call")
-        async def mcp_call(body: MCPCallRequest, session: Dict[str, Any] = Depends(self._require_session)):
+        async def mcp_call(body: MCPCallRequest, session: Dict[str, Any] = Depends(require_admin)):
             host, port, token, error = self._resolve_mcp_target(body.server_url, body.token)
             if error:
                 return {"error": error}

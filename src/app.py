@@ -146,16 +146,7 @@ class SNDBXApp:
                 continue
 
             self.logger.info(f"Sandbox '{sandbox_id}' has run_at_startup=true; ensuring it is running")
-            status = self.sandbox_manager.get_status(sandbox_id)
-            if status.running:
-                self.logger.info(f"Sandbox '{sandbox_id}' is already running")
-                continue
-
-            # Try start first (works when container already exists but is stopped).
             ok, out = self.sandbox_manager.start_sandbox(sandbox_id)
-            if not ok:
-                # If start failed, try create (works when container does not exist).
-                ok, out = self.sandbox_manager.create_sandbox(sandbox_id)
 
             if ok:
                 self.logger.info(f"Sandbox '{sandbox_id}' is running")

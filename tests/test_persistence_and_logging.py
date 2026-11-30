@@ -59,6 +59,16 @@ class PersistenceTests(unittest.TestCase):
         commands = [call.args[0] for call in manager._run_docker_cmd.call_args_list]
         self.assertNotIn(["rm", "-f", "sndbx-test"], commands)
 
+    def test_restart_stops_if_disposable_layer_was_not_removed(self) -> None:
+        """Report a removal error without restarting the dirty container."""
+        manager = self._manager({"persistent": False})
+        manager._run_docker_cmd.side_effect = [(True, "stopped"), (False, "busy")]
+        manager.start_sandbox = Mock()
+        ok, message = manager.restart_sandbox("test")
+        self.assertFalse(ok)
+        self.assertIn("busy", message)
+        manager.start_sandbox.assert_not_called()
+
     def test_recreate_refuses_a_changed_rootfs(self) -> None:
         """Protect the writable layer of a persistent sandbox."""
         manager = self._manager({"persistent": True})
@@ -157,6 +167,19 @@ class RequestLogRotationTests(unittest.TestCase):
         self.assertEqual(entry["type"], "request")
         self.assertIn("ts", entry)
         close_server(server)
+
+    def test_request_log_masks_tokens_without_changing_dispatch_data(self) -> None:
+        """Mask envelope and nested proxy tokens while retaining diagnostic fields."""
+        server = self._server(64)
+        self.addCleanup(close_server, server)
+        request = {"method": "test", "token": "outer-test-value",
+                   "params": [{"auth": {"token": "inner-test-value"}}]}
+        server._log_rpc("request", request)
+        raw = (self.root / "logs" / "mcp_requests.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("outer-test-value", raw)
+        self.assertNotIn("inner-test-value", raw)
+        self.assertEqual(json.loads(raw)["data"]["method"], "test")
+        self.assertEqual(request["params"][0]["auth"]["token"], "inner-test-value")
 
 
 if __name__ == "__main__":

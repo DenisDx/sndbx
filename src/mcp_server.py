@@ -261,12 +261,26 @@ class MCPServer:
         if self._request_log_file is None:
             return
         try:
+            if type_ == "request" and isinstance(data, dict):
+                data = self._redact_request_tokens(data)
             entry = {"type": type_, "ts": datetime.now(timezone.utc).isoformat(), "data": data}
             self._request_log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except Exception as exc:
             logger.warning("Failed to write MCP request log entry: %s", exc)
             return
         self._rotate_request_log_if_needed()
+
+    @staticmethod
+    def _redact_request_tokens(value: Any) -> Any:
+        """Return JSON request data with token fields masked, including nested proxy requests."""
+        if isinstance(value, dict):
+            return {
+                key: "[REDACTED]" if key.lower() == "token" else MCPServer._redact_request_tokens(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [MCPServer._redact_request_tokens(item) for item in value]
+        return value
 
     def _cors_headers(self, request: web.Request) -> Dict[str, str]:
         """Build CORS headers for browser-based MCP calls.

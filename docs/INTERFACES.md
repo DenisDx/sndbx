@@ -1,6 +1,6 @@
 # sndbx — Interface and Protocol Reference
 
-> Part of the sndbx specification. See [`../SPEC_NEW.md`](../SPEC_NEW.md) for
+> Companion to the [sndbx specification](../SPEC.md). See [ARCHITECTURE.md](../ARCHITECTURE.md) for
 > the architecture and [`IMAGES.md`](IMAGES.md) for the image contract.
 
 This document is the normative reference for every interface sndbx exposes or
@@ -147,7 +147,7 @@ argument vector:
 
 | Tool | argv | stdin |
 |---|---|---|
-| `read_file` | `sh -c 'tail -n +N "$1" \| head -n M' sh <path>` | — |
+| `read_file` | `sh -c <line-window script> sh <path>`; `tail` to EOF, `sed` for a bounded range, `head` for a zero limit | — |
 | `write_file` | `sh -c 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"' sh <path>` | the file content |
 | `patch_file` | `sh -c 'cat -- "$1"' sh <path>` then `sh -c 'mkdir -p … && cat > "$1"' sh <path>` | the patched file content |
 
@@ -155,8 +155,10 @@ Consequences:
 
 - The path is an argv entry, never shell text: spaces, quotes and backticks
   in a path are literal.
-- File content travels over stdin, so a file body can contain any byte
-  sequence — including a line that looks like a heredoc delimiter.
+- A line offset or limit must be a non-negative integer. Bounded reads stop
+  at the requested last line and report file-open errors rather than an empty success.
+- Text writes travel over stdin, so a line that looks like a heredoc
+  delimiter is ordinary text. The tool is not a binary transfer protocol.
 - `write_file` creates parent directories with `mkdir -p`.
 - `patch_file` needs **no interpreter inside the guest**: the file is read
   through `cat`, the replacement is applied on the host, and the result is
@@ -271,6 +273,10 @@ appended to `logs/mcp_requests.jsonl`:
 {"type": "response", "ts": "2026-10-22T12:00:00.001000+00:00", "data": { … }}
 ```
 
+Request fields named `token` are masked, including nested proxy requests.
+This is not general secret detection: command text, file contents and tool
+responses can be sensitive. Restrict access to current and rotated logs.
+
 The file is line-buffered. `logging.mcp_request_log_max_mb` (default 64, `0`
 disables) caps its size: when the cap is reached the file is renamed to
 `mcp_requests.jsonl.1` and a fresh one is started. The age-based wipe
@@ -283,8 +289,12 @@ disables) caps its size: when the cap is reached the file is renamed to
 ### 2.1 Conventions
 
 - Base URL: `http://<webui.bind>:<webui.port>` (default `30080`).
-- All endpoints except `/api/auth/login` and `/api/auth/logout` require the
-  `sndbx_session` cookie. A missing or expired session yields `401`.
+- Host API routes below require the `sndbx_session` cookie except for login
+  and logout. A missing or expired session yields `401`. The mounted settings
+  app has its own public health/assets and principal checks (see §4).
+- Sandbox and image actions, service restart, Kata repair, system logs and
+  both MCP passthrough POSTs require `all`. A signed-in viewer gets `403`
+  before the operation runs. Dashboard status and monitoring remain readable.
 - Request bodies are JSON. Query parameters are documented per endpoint.
 - The frontend is served from `/` and mounted **last**, so API routes always
   take priority over static files.
@@ -380,8 +390,7 @@ A second build for the same image is refused with
 - `/api/runtime/kata/repair` re-registers the Kata runtime in
   `/etc/docker/daemon.json` using passwordless `sudo`. When it cannot, it
   returns the manual command sequence in `manual_commands`.
-- **Known defect:** the endpoint currently always fails with HTTP 500. The
-  implementation is unreachable dead code — see
+- The former HTTP 500 caused by an unreachable repair method is documented in
   [`STATUS_AND_ROADMAP.md` §4.1, A1](STATUS_AND_ROADMAP.md#41-application-defects).
 
 ### 2.8 MCP passthrough
@@ -393,9 +402,11 @@ A second build for the same image is refused with
 | `POST` | `/api/mcp/tools` | `{server_url?, token?}` | The MCP server's `tools/list` result. |
 | `POST` | `/api/mcp/call` | `{method, params, request?, server_url?, token?}` | The MCP server's JSON-RPC result. |
 
-`server_url` accepts `host:port` or a full URL; the host and port override the
-configured ones. `token` overrides the configured token. When neither is
-given, the first entry of `mcp.auth.tokens[]` is used.
+The backend accepts `host:port` or an HTTP URL with an explicit port, and
+posts to `/mcp` without following redirects. Leaving `server_url` blank
+selects the configured listener and allows fallback to the first configured
+token. An explicit destination uses **only** the caller's credentials; an
+HTTPS override is rejected rather than silently downgraded.
 
 These endpoints are used by the Web UI's "MCP test" tab. They are a **client**
 of the MCP server, not an internal shortcut.

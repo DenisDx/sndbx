@@ -55,7 +55,9 @@ Expected result: exit code `0`. A `SyntaxWarning` is not a successful
 correction; record it as a follow-up issue and fix it in the changed code when
 applicable.
 
-Check that the main configuration parses without starting services:
+Check that the main configuration parses without starting services. Use a
+test checkout: loading configuration may import and retire a legacy
+auto-start overrides file. Do not run this as a read-only production probe.
 
 ```bash
 PYTHONPATH=src venv/bin/python - <<'PY'
@@ -89,7 +91,8 @@ The current suite covers:
 - read-only root filesystem and tmpfs configuration;
 - mount validation and safe recreate behavior;
 - image update safety, including protection of `data/`;
-- backup configuration validation and disabled-by-default behavior;
+- backup configuration validation, disabled-by-default behavior and per-image
+  exclusion across a schedule refresh;
 - GNU tar verification;
 - full and incremental archive generation;
 - full backup rotation, snapshot protection, restore chains, archive naming,
@@ -100,7 +103,10 @@ The current suite covers:
 - log wiping, the MCP request log rotation, and the file-tool argv contract;
 - the VM-side MCP proxy client, the tool allow-list and the proxy tool;
 - SSH forwarder session expiry;
-- sandbox persistence semantics;
+- sandbox persistence semantics, including refusal to restart a disposable
+  container whose writable layer could not be removed;
+- Web UI `401`/`403` checks before privileged operations, backend MCP token
+  scoping, and masking of nested request tokens without mutating dispatch data;
 - the vendored frontend assets and the fixed frontend defects.
 
 Run focused suites when changing a specific subsystem:

@@ -15,8 +15,8 @@ from mcp_proxy import McpProxyError, VmMcpClient, tool_is_allowed
 logger = get_logger("mcp")
 
 
-READ_FILE_SCRIPT = 'tail -n +{offset} "$1"'
-READ_FILE_LIMIT_SCRIPT = 'tail -n +{offset} "$1" | head -n {limit}'
+READ_FILE_SCRIPT = 'tail -n +{offset} < "$1"'
+READ_FILE_LIMIT_SCRIPT = "sed -n '{offset},{end}p;{end}q' < \"$1\""
 WRITE_FILE_SCRIPT = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
 READ_FILE_RAW_SCRIPT = 'cat -- "$1"'
 
@@ -233,12 +233,18 @@ class ToolHandlers:
 
         logger.info("tool_read_file sandbox=%s path=%s offset=%s limit=%s", sandbox_id, path, offset, limit)
 
-        if limit is not None:
+        if type(offset) is not int or offset < 0:
+            return {"error": "offset must be a non-negative integer"}
+        if limit is not None and (type(limit) is not int or limit < 0):
+            return {"error": "limit must be a non-negative integer"}
+        if limit == 0:
+            script = 'head -n 0 < "$1"'
+        elif limit is not None:
             script = READ_FILE_LIMIT_SCRIPT.format(
-                offset=int(offset) + 1, limit=int(limit)
+                offset=offset + 1, end=offset + limit
             )
         else:
-            script = READ_FILE_SCRIPT.format(offset=int(offset) + 1)
+            script = READ_FILE_SCRIPT.format(offset=offset + 1)
         argv = ["sh", "-c", script, "sh", path]
         success, output = self.sandbox_manager.exec_argv(sandbox_id, argv)
         logger.info("tool_read_file finished sandbox=%s success=%s", sandbox_id, success)

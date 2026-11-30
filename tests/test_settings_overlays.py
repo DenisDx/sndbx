@@ -105,6 +105,13 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaises(OverlayError):
             discover_overlays(self.path, self.root)
 
+    def test_reports_invalid_sandboxes_section_with_its_source(self) -> None:
+        """Report the overlay path instead of failing inside dictionary lookup."""
+        path = self.write("demo", "{sandboxes: []}")
+        with self.assertRaises(OverlayError) as raised:
+            discover_overlays(self.path, self.root)
+        self.assertIn(str(path), str(raised.exception))
+
     def test_rejects_wrong_directory(self) -> None:
         self.write("other", '{ sandboxes: { items: { demo: { title: "x" } } } }')
         with self.assertRaises(OverlayError):

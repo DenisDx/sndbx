@@ -1,6 +1,6 @@
 # sndbx — Image Subsystem
 
-> Part of the sndbx specification. See [`../SPEC_NEW.md`](../SPEC_NEW.md) for
+> Companion to the [sndbx specification](../SPEC.md). See [ARCHITECTURE.md](../ARCHITECTURE.md) for
 > the architecture and configuration model, and
 > [`INTERFACES.md`](INTERFACES.md) for the hook protocol reference.
 

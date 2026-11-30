@@ -1209,6 +1209,7 @@ pkill -x sshd || true
                 sandbox_id,
                 remove_output,
             )
+            return False, f"Container stopped but its writable layer was not removed: {remove_output}"
         return success, output
 
     @staticmethod

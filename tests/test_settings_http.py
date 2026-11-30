@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from unittest.mock import Mock, patch
 
 from settings.aiset_path import ensure_aiset
 
@@ -140,6 +141,45 @@ class SettingsHttpTests(unittest.TestCase):
             asgi_call(self.app, "GET", "/api/settings/value?document=main&path=/title", cookie)
         )
         self.assertEqual(status, 200)
+
+    def test_management_routes_require_full_permissions(self) -> None:
+        """Deny anonymous and viewer sessions before invoking host operations."""
+        viewer = self.server.sessions.create("viewer", [])
+        for path, body in (
+            ("/api/image/demo/action", {"action": "build"}),
+            ("/api/sandbox/demo/action", {"action": "start"}),
+            ("/api/service/restart", {}), ("/api/runtime/kata/repair", {}),
+            ("/api/mcp/tools", {}), ("/api/mcp/call", {"method": "tools/list"}),
+            ("/api/system-log", None),
+        ):
+            for cookie, expected in ((None, 401), (viewer, 403)):
+                with self.subTest(path=path, expected=expected):
+                    headers = {"content-type": "application/json"}
+                    if cookie:
+                        headers["cookie"] = f"sndbx_session={cookie}"
+                    status, _, _ = run(asgi_call(self.app, "GET" if body is None else "POST",
+                                                  path, headers, json.dumps(body).encode()))
+                    self.assertEqual(status, expected)
+
+    def test_admin_start_preserves_the_manager_error(self) -> None:
+        """Return the lifecycle manager's failure instead of retrying creation."""
+        self.server.sandbox_manager.start_sandbox = Mock(return_value=(False, "not ready"))
+        status, _, body = run(asgi_call(self.app, "POST", "/api/sandbox/demo/action",
+                                        {**self.cookie, "content-type": "application/json"},
+                                        b'{"action":"start"}'))
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": False, "message": "not ready"})
+
+    def test_mcp_proxy_scopes_default_credentials_to_default_target(self) -> None:
+        """Keep configured tokens local and refuse malformed or non-HTTP overrides."""
+        with patch.object(self.server, "_mcp_config_target", return_value=("localhost", 30081, "default-test")):
+            resolve = self.server._resolve_mcp_target
+            self.assertEqual(resolve(""), ("localhost", 30081, "default-test", None))
+            self.assertEqual(resolve("http://custom.invalid:81"), ("custom.invalid", 81, "", None))
+            self.assertEqual(resolve("custom.invalid:81", "user-test"),
+                             ("custom.invalid", 81, "user-test", None))
+            for invalid in ("http://example.invalid:bad", "https://example.invalid:443"):
+                self.assertIsNotNone(resolve(invalid)[3])
 
     def test_write_requires_revisions_and_preserves_file(self) -> None:
         tree_status, _, tree_body = run(

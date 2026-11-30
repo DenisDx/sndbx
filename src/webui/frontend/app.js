@@ -1476,10 +1476,11 @@ function mcpGetCheckedValue(name, fallback) {
 function mcpReadConnectionSettings() {
   const urlInput = $("mcp-server-url");
   const tokenInput = $("mcp-token");
+  const execution = mcpGetCheckedValue("mcp-execution", "backend");
   return {
-    serverUrl: ((urlInput && urlInput.value) || "").trim(),
+    serverUrl: urlInput?.value.trim() || (execution === "frontend" ? urlInput?.placeholder : "") || "",
     token: ((tokenInput && tokenInput.value) || "").trim(),
-    execution: mcpGetCheckedValue("mcp-execution", "backend"),
+    execution,
     transport: mcpGetCheckedValue("mcp-mode", "http"),
   };
 }
@@ -1502,12 +1503,15 @@ function mcpBuildDefaultUrl(connectInfo) {
 
 async function mcpInitConnectionDefaults() {
   const urlInput = $("mcp-server-url");
-  if (!urlInput || (urlInput.value || "").trim()) {
+  if (!urlInput || urlInput.dataset.defaultReady || urlInput.value.trim()) {
     return;
   }
 
   const connectInfo = await apiGet("/api/mcp/connect-info");
-  urlInput.value = mcpBuildDefaultUrl(connectInfo || {});
+  if (connectInfo) {
+    urlInput.placeholder = mcpBuildDefaultUrl(connectInfo);
+    urlInput.dataset.defaultReady = "true";
+  }
 }
 
 async function mcpCallBackend(request, settings) {

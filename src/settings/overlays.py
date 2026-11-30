@@ -59,21 +59,6 @@ def overlay_dir_for(root_dir: Path, sandbox_id: str, sandbox: dict[str, Any]) ->
     return None
 
 
-def stored_top_level_keys(path: Path) -> list[str]:
-    """Read the top-level keys of an overlay without resolving placeholders."""
-    document = Document(path.read_text(encoding="utf-8"), origin=path.name)
-    stored = document.stored_value(document.root)
-    return list(stored) if isinstance(stored, dict) else []
-
-
-def stored_sandbox_ids(path: Path) -> list[str]:
-    """Read sandbox ids declared by an overlay file."""
-    document = Document(path.read_text(encoding="utf-8"), origin=path.name)
-    stored = document.stored_value(document.root)
-    items = stored.get("sandboxes", {}).get("items", {}) if isinstance(stored, dict) else {}
-    return list(items) if isinstance(items, dict) else []
-
-
 def discover_overlays(root_dir: Path, root_effective: dict[str, Any]) -> list[OverlayDocument]:
     """Find, validate and label every images/*/sndbx.overlay.json5."""
     root_sandboxes = root_effective.get("sandboxes", {}).get("items", {})
@@ -82,13 +67,18 @@ def discover_overlays(root_dir: Path, root_effective: dict[str, Any]) -> list[Ov
 
     for path in sorted((root_dir / "images").glob(f"*/{OVERLAY_NAME}")):
         directory = path.parent.name
-        top_level = stored_top_level_keys(path)
-        unexpected = set(top_level) - ALLOWED_TOP_LEVEL
+        document = Document(path.read_text(encoding="utf-8"), origin=path.name)
+        stored = document.stored_value(document.root)
+        if not isinstance(stored, dict):
+            raise OverlayError(f"{path}: expected an overlay object")
+        unexpected = set(stored) - ALLOWED_TOP_LEVEL
         if unexpected:
             raise OverlayError(
                 f"{path}: unsupported top-level section(s): {', '.join(sorted(unexpected))}"
             )
-        ids = stored_sandbox_ids(path)
+        sandboxes = stored.get("sandboxes")
+        items = sandboxes.get("items") if isinstance(sandboxes, dict) else None
+        ids = list(items) if isinstance(items, dict) else []
         if not ids:
             raise OverlayError(f"{path}: sandboxes.items is empty")
         for sandbox_id in ids:

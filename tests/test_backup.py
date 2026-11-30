@@ -400,6 +400,12 @@ class BackupManagerRunTests(unittest.TestCase):
             self.assertFalse(result.success)
             self.assertIn("root backup helper failed", result.message)
 
+            manager._run_root_backup_helper.return_value = None
+            result = manager.run_backup("s1")
+            self.assertFalse(result.success)
+            self.assertIn("verify backup helper archive", result.message)
+            self.assertFalse((root / "backup/demo/demo.chain.json").exists())
+
     def test_run_for_unknown_sandbox_returns_error(self) -> None:
         """Return a structured failure for an unknown sandbox id."""
         manager = BackupManager(
@@ -741,6 +747,7 @@ class BackupManagerPerImageLockTests(unittest.TestCase):
                 manager._running["demo"] = lock
                 await lock.acquire()
                 try:
+                    manager.reconfigure()
                     return await asyncio.gather(
                         manager.run_backup_async("a"),
                         manager.run_backup_async("a"),
@@ -750,6 +757,7 @@ class BackupManagerPerImageLockTests(unittest.TestCase):
                     manager._running.pop("demo", None)
 
             first, second = asyncio.run(runner())
+            self.assertFalse(first.success)
             self.assertFalse(second.success)
             self.assertIn("already running", second.message)
 

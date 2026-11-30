@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import tempfile
 import unittest
-from unittest.mock import Mock
+from pathlib import Path
 
-from tools import ToolHandlers, READ_FILE_LIMIT_SCRIPT, READ_FILE_SCRIPT
+from tools import ToolHandlers, READ_FILE_SCRIPT
 
 
 class RecordingManager:
@@ -51,12 +53,30 @@ class FileToolTests(unittest.TestCase):
         self.assertNotIn("/root/a b.txt", argv[2])
 
     def test_read_file_honours_the_limit(self) -> None:
-        """Add the head pipeline when a limit is given."""
-        asyncio.run(self.handlers.tool_read_file(
-            {"path": "/root/a.txt", "offset": 4, "limit": 10}, "demo-env", "token"
-        ))
-        script = self._argv()[2]
-        self.assertEqual(script, READ_FILE_LIMIT_SCRIPT.format(offset=5, limit=10))
+        """Check line windows, including zero and a final line without a newline."""
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "notes"
+            path.write_text("one\ntwo\nthree", encoding="utf-8")
+            for offset, limit, expected in ((1, 1, "two\n"), (1, 4, "two\nthree"), (0, 0, "")):
+                asyncio.run(self.handlers.tool_read_file(
+                    {"path": str(path), "offset": offset, "limit": limit}, "demo-env", "token"
+                ))
+                self.assertEqual(subprocess.check_output(self._argv(), text=True), expected)
+            path.unlink()
+            asyncio.run(self.handlers.tool_read_file(
+                {"path": str(path), "limit": 1}, "demo-env", "token"
+            ))
+            result = subprocess.run(self._argv(), capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_rejects_invalid_line_windows_before_running_a_command(self) -> None:
+        """A negative limit or a noninteger offset is a parameter error."""
+        for field in ({"limit": -1}, {"offset": 1.5}):
+            result = asyncio.run(self.handlers.tool_read_file(
+                {"path": "notes", **field}, "demo-env", "token"
+            ))
+            self.assertIn("error", result)
+        self.assertFalse(self.manager.calls)
 
     def test_read_file_without_a_limit_reads_to_eof(self) -> None:
         """Omit the head pipeline when no limit is given."""

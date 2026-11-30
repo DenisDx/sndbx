@@ -44,9 +44,7 @@ memory/
 # own sndbx.overlay.json5; the root repository does not track them.
 images/*/
 !images/default_sandbox_1/
-!images/default_sandbox_1/**
 !images/mcp_toolbox_1/
-!images/mcp_toolbox_1/**
 
 # Workspace/editor settings
 .vscode/
@@ -59,9 +57,9 @@ Thumbs.db
 # Project-specific internal docs/instructions
 AGENTS.md
 
-#local files
-_local_*.*
-_local_*/
+# Local document overrides, including the legacy prefix
+local_*
+_local_*
 
 # Working config (generated from template during install)
 config.json5

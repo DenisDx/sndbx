@@ -1,6 +1,8 @@
 # Getting Started with sndbx MVP
 
-This guide helps you get sndbx up and running.
+This is the original MVP walkthrough. For a new installation use the
+[current installation guide](README.md#installation) and [test protocol](TEST.md).
+The examples below are retained as a historical record.
 
 ## Prerequisites
 
@@ -268,7 +270,7 @@ sandboxes: {
 ## Next Steps
 
 1. See [README.md](README.md) for detailed MCP examples
-2. See [MVP_SUMMARY.md](MVP_SUMMARY.md) for architecture overview
+2. See the [MVP delivery record](docs/mvp/IMPLEMENTATION_LOG.md) for the original architecture, or [ARCHITECTURE.md](ARCHITECTURE.md) for today's components.
 3. Configure custom sandboxes in config.json5
 4. Add more tokens in `.env` for multiple users
 5. Setup systemd service for automatic startup
