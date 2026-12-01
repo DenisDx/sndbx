@@ -21,7 +21,7 @@ This includes the image source and its persistent `data/` directory. It does
 not archive Docker storage under `/var/lib/docker`, Docker containers, or
 external bind mounts outside the image directory.
 
-For example, the Obsidian vault and `Agents_shared` are external mounts and
+For example, application documents and a shared workspace can be external mounts and
 are intentionally not included in an Assistant image backup.
 
 ## Configuration
@@ -54,10 +54,10 @@ Each local image gets an isolated backup directory:
 
 ```text
 backup/
-  denis_obsidian_assistant/
-    denis_obsidian_assistant-2026-10-10T110000Z-full.tar.gz
-    denis_obsidian_assistant-2026-10-11T110000Z-incremental.tar.gz
-    denis_obsidian_assistant.snar
+  example_image/
+    example_image-2026-10-10T110000Z-full.tar.gz
+    example_image-2026-10-11T110000Z-incremental.tar.gz
+    example_image.snar
 ```
 
 The directory name is `local_image_id`, not a sandbox ID or Docker image tag.
@@ -133,7 +133,7 @@ an archive breaks restoration of later changes in that chain.
 3. Add configuration documentation.
    - Keep backup absent/disabled by default in generic sandbox examples.
    - Enable the agreed daily incremental / weekly full configuration for
-     `denis-obsidian-assistant`.
+     `example-local-image`.
    - Document the archive layout and restoration chain in the main README.
 
 4. Add automated tests.
@@ -237,7 +237,7 @@ chains for recovery.
 
    The active configuration currently contains more than one enabled `backup`
    block. Keep `backup.enabled: true` only for the intended
-   `denis-obsidian-assistant` sandbox, as originally requested, unless each
+   `example-local-image` sandbox, as originally requested, unless each
    additional enabled VM has an explicit backup policy and independent local
    image directory.
 

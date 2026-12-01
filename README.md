@@ -662,9 +662,13 @@ Lifecycle hook (`app.py`):
 
 Web UI dashboard includes a "Local images" panel with Build/Rebuild/Update buttons.
 
-### Per-VM Local Image Backups
+### Per-VM backups
 
-sndbx can run an internal incremental backup scheduler for local image directories. The scheduler runs inside the existing `sndbx.service` process; it does not use cron, systemd timers, Docker image export, or a separate daemon. The feature is opt-in per sandbox.
+sndbx runs one internal scheduler. Backups are disabled by default and can be
+enabled per VM with the dashboard checkbox or `enabled: true`. Global defaults
+can live at the root `backup` block. An image overlay can override them, and
+the VM entry in the root config can override the overlay. The scheduler applies
+committed backup settings without restarting VM processes.
 
 When a virtual machine creates files under a different host UID or GID, install
 the non-interactive root backup helper once as an administrator:
@@ -694,9 +698,17 @@ Live backups are file-level, not application-consistent. A file read failure
 now fails the run and does not advance the snapshot or publish an archive;
 files changing during a live VM backup can therefore require a retry.
 
-Enable it in `config.json5`:
+Default and per-VM settings:
 
 ```json5
+backup: {
+  directory: "./backup",
+  interval_hours: 24,
+  full_every: 7,
+  min_free_gib: 50,
+  warn_vm_data_gib: 50,
+  retention_count: 3,
+},
 sandboxes: {
   items: {
     "sandbox-1": {
@@ -704,8 +716,7 @@ sandboxes: {
       local_image_id: "demo",
       backup: {
         enabled: true,
-        interval_hours: 24,
-        full_every: 7,
+        daily_at_utc: "03:00",
       },
     },
   },
@@ -716,7 +727,14 @@ sandboxes: {
 |---|---:|---|
 | `enabled` | boolean | Enables the scheduler for this sandbox. Default: `false`. |
 | `interval_hours` | positive integer | Time between backup runs. |
+| `daily_at_utc` | `HH:MM` | Daily UTC run; alternative to `interval_hours`. |
+| `directory` | path | Backup root. Relative paths use the sndbx root; `~` uses the service user's home. |
 | `full_every` | positive integer | Create a new full backup after this many backup intervals. |
+| `min_free_gib` | non-negative integer | Required destination reserve before a run. Default 50. A blocked job is reported in the dashboard. |
+| `warn_vm_data_gib` | non-negative integer | Persistent dashboard warning threshold for allocated VM data. Default 50. |
+| `include_scripts_and_external_files` | boolean | Create a portable, self-contained full archive. Default false. |
+| `script` | relative path | Optional image-local isolated writer for portable mode. |
+| `retention_count` | positive integer | Number of successful portable archives to retain. Default 3. |
 
 The initial run always creates a full backup. Invalid backup settings are reported in the sndbx log and skipped; they must not stop the rest of sndbx.
 
@@ -724,7 +742,14 @@ The initial run always creates a full backup. Invalid backup settings are report
 
 The scheduler archives the image source directory `images/<local_image_id>/`, which includes its persistent `data/` directory. It does **not** archive Docker storage under `/var/lib/docker`, Docker containers, or external bind mounts outside the image directory.
 
-For example, the Obsidian vault and `Agents_shared` are external mounts and are intentionally not included in an `Assistant` image backup.
+For a portable archive, enable `include_scripts_and_external_files`. sndbx then
+stops the VM with its configured grace period, runs the image script in a
+networkless read-only Docker reader, verifies the full archive, atomically
+publishes it and restarts only the VM that was running. The whole image
+directory and declared external binds are included. Image scripts can exclude
+their internal rollback copies; image-specific policy excludes update captures,
+old maintenance archives and stale runtime trees while retaining live data.
+Docker and the root helper are not exposed to the writer.
 
 #### Archive layout
 
@@ -732,10 +757,10 @@ Each local image gets an isolated backup directory:
 
 ```text
 backup/
-  denis_obsidian_assistant/
-    denis_obsidian_assistant-2026-10-10T110000Z-full.tar.gz
-    denis_obsidian_assistant-2026-10-11T110000Z-incremental.tar.gz
-    denis_obsidian_assistant.snar
+  example_image/
+    example_image-2026-10-10T110000Z-full.tar.gz
+    example_image-2026-10-11T110000Z-incremental.tar.gz
+    example_image.snar
 ```
 
 The directory name is `local_image_id`, not a sandbox ID or Docker image tag. This keeps the archive location stable when a sandbox ID or tag changes. Archive names use UTC timestamps and contain either `full` or `incremental`. The snapshot file (`.snar`) is private scheduler state.
@@ -752,6 +777,19 @@ Restore must occur into an empty target directory, not over a running image dire
 4. Build the image and create a new sandbox from the restored directory.
 
 The full archive and every subsequent incremental archive are required. Losing an archive breaks restoration of later changes in that chain.
+
+Portable archives are independent. On a clean compatible sndbx host:
+
+```bash
+sudo ./venv/bin/python scripts/restore_backup.py \
+  /path/to/<vm>-<UTC>-portable.tar.gz --root "$PWD"
+```
+
+The restore command validates links and paths, preserves owners, modes, ACLs and
+xattrs, creates the missing image and external directories, remaps host-only
+mount paths, adds the sandbox to `config.json5`, validates the result and starts
+the VM through sndbx. It refuses to overwrite an existing VM and does not restore
+the host's unrelated configuration or sudo rules.
 
 A typical restore:
 

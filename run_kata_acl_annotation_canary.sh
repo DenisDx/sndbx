@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 runtime_name=kata-acl
-image=denis-obsidian-assistant:latest
+image=${SNDBX_SMOKE_IMAGE:-default_sandbox_1}
 kata_config=/etc/kata-containers/runtime-rs/configuration-acl.toml
 annotation_key=io.katacontainers.config.hypervisor.virtio_fs_extra_args
 annotation_value='--thread-pool-size=1,--no-announce-submounts,--posix-acl=always'

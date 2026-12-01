@@ -32,6 +32,7 @@ These established paths are referenced by the protected baseline.
 | [proposal_1.md](proposal_1.md) | Coding assignments from the current audit, with evidence, constraints and acceptance checks. |
 | [Settings design](proposal_aiset_integration.md) / [delivery record](execution_aiset_integration.md) | Descriptor, root/overlay model, runtime and Web UI design; separately, rollout phases, deviations, commands and verification. The established delivery-log path is referenced by the baseline and the completed proposal. |
 | [Backups](proposal_backup.md) / [monitoring](proposal_monitoring.md) | Per-VM backup and runtime monitoring designs and delivery notes. |
+| [Built-in backup controls](proposal_backup_v2.md) | Follow-up proposal for inherited schedules and destinations, storage warnings, and portable VM restore. |
 | [ClawVM](proposal_clawvm.md) / [LangVM](proposal_langvm_update.md) | VM-specific design and update plans. |
 | [Kata update](proposal_update_2.md) | Earlier grouped host-runtime changes. |
 | [MVP delivery record](docs/mvp/IMPLEMENTATION_LOG.md) / [original walkthrough](GETTING_STARTED.md) | Historical first delivery and first-run examples. Use the main README for current operations. |

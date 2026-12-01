@@ -13,8 +13,8 @@ global default.
 ## Problem
 
 The existing Kata runtime does not expose host POSIX ACL metadata through
-VirtioFS. The assistant needs host ACL entries for UID 1002 to access its
-Obsidian share without weakening host permissions.
+VirtioFS. A configured guest needs host ACL entries for its assigned UID to
+access an external share without weakening host permissions.
 
 An isolated Kata 4.1 canary established the following behavior:
 
@@ -93,10 +93,10 @@ changing default shares.
 ### Stage 4: Controlled Rollout
 
 - Recreate one disposable default sandbox and validate normal shared mounts.
-- Recreate only the Obsidian assistant with `virtiofs_profile:
+- Recreate only the affected optional sandbox with `virtiofs_profile:
   "posix-acl-compat"`.
-- Validate actual Obsidian ACL visibility and UID 1002 access, SSH on 11022,
-  HTTPS on 11443, and Gateway availability.
+- Validate the configured external-share ACL visibility and guest UID access,
+  SSH on its configured host port, HTTPS and application availability.
 - Retire the parallel `kata-acl` runtime only after all migration acceptance
   checks pass.
 
@@ -104,7 +104,7 @@ changing default shares.
 
 - Do not disable announced submounts globally.
 - Do not permit user-supplied arbitrary Kata annotations.
-- Do not alter `/home/denis/Obsidian` or other external host shares during
+- Do not alter external host shares during
   canaries.
 - Do not restart `sndbx.service` as part of runtime validation.
 
@@ -117,7 +117,7 @@ changing default shares.
 - Only explicitly configured compatibility sandboxes get the ACL workaround.
 - Compatibility sandboxes refuse nested host mount sources before Docker
   creation.
-- The assistant reads the host ACL on the real Obsidian mount as UID 1002
+- The compatibility sandbox reads the host ACL on its configured mount as its guest UID
   without changing host permissions.
 - Every privileged installer action has a tested rollback path and does not
   remove active runtime assets.
@@ -139,8 +139,8 @@ not inherit the legacy `memory_slots = 0` compatibility setting.
 The two sandboxes that were running before migration were recreated:
 
 - `sandbox-1` runs with the normal VirtioFS profile.
-- `denis-obsidian-assistant` runs with `posix-acl-compat`.
+- The optional compatibility sandbox runs with `posix-acl-compat`.
 
 Post-migration checks confirmed Kata 4.1.0, no remaining `kata-acl` runtime or
-legacy Kata assets, host Obsidian ACL visibility inside the assistant, UID 1002
-access, SSH on port 11022, and HTTPS on port 11443.
+legacy Kata assets, external-share ACL visibility in a compatibility
+sandbox, configured UID access, SSH and HTTPS.

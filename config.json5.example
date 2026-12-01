@@ -8,6 +8,16 @@
   title: "sndbx minimal setup",
   instance: "${SNDBX_INSTANCE:-sndbx-dev}",
   root: "${SNDBX_ROOT}",
+
+  backup: {
+    directory: "./backup",
+    interval_hours: 24,
+    full_every: 7,
+    min_free_gib: 50,
+    warn_vm_data_gib: 50,
+    retention_count: 3,
+    include_scripts_and_external_files: false,
+  },
   
   logging: {
     level: "${LOG_LEVEL:-info}",
@@ -124,8 +134,8 @@
         ],
         // Optional daily incremental / weekly full backup of images/<local_image_id>.
         // When `local_image_id` differs from the image name, the backup target is
-        // images/<local_image_id>/. External mounts (e.g. Obsidian, Agents_shared)
-        // are intentionally excluded. See README.md "Backup" for the restore chain.
+        // images/<local_image_id>/. External mounts are intentionally excluded
+        // unless portable mode is enabled. See README.md "Backup".
         // backup: {
         //   enabled: true,
         //   interval_hours: 24,

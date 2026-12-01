@@ -300,7 +300,7 @@ be present; `/etc/docker/daemon.json` must exist and be valid JSON;
 6. Validate the shim (`--version` must print `kata_acl_shim=VALID`).
 7. Register the runtime in `/etc/docker/daemon.json` (backing it up first) and
    `systemctl reload docker`.
-8. Smoke test: run `denis-obsidian-assistant:latest` with `--runtime kata-acl`.
+8. Smoke test: run the selected `SNDBX_SMOKE_IMAGE` with `--runtime kata-acl`.
 
 **Transactionality.** A `trap` on `EXIT HUP INT TERM` restores the backed-up
 `daemon.json`, removes the generated configuration and `/opt/kata-acl`, and
@@ -589,7 +589,7 @@ record of what was wrong and what replaced it.
 | 5 | `install.sh` never created `sessions/` or `backup/`. | Both are created during installation. |
 | 6 | `install_kata_acl.sh` required the **legacy** `/etc/kata-containers/configuration.toml` as its template source. | It now uses the runtime-rs configuration when present and falls back to the legacy path. |
 | 7 | `run_kata_virtiofs_acl_canary.sh` expected the legacy `/usr/local/bin/kata-runtime`, which `migrate_to_kata_4_1.sh` deletes. | The canary resolves the configuration from `daemon.json` and validates it by parsing the TOML with `tomllib` instead of calling the removed binary. |
-| 8 | `install_kata_acl.sh` and `migrate_to_kata_4_1.sh` hard-coded `denis-obsidian-assistant:latest` for their smoke tests. | The image is configurable through `SNDBX_SMOKE_IMAGE`. |
+| 8 | `install_kata_acl.sh` and `migrate_to_kata_4_1.sh` hard-coded a user image for their smoke tests. | The image is configurable through `SNDBX_SMOKE_IMAGE` and defaults to a tracked demo. |
 | 9 | `uninstall.sh` left `sessions/`, `backup/`, `config.json5.bak*`, the backup helper and its sudoers rule behind. | They are now removed: the in-tree paths by the removal menu, the privileged helper by a separate opt-in prompt. `images/` and the `kata-acl` runtime are still left alone. |
 | 10 | `.env.example` declared `VM_ID`, `VM_SSH_USER`, `VM_SSH_PORT_RANGE_START` and `VM_SSH_PORT_RANGE_END`, which nothing consumes. | Removed. |
 | 11 | `config.json5` consumed `SNDBX_INSTANCE` and `LOG_TIMEZONE`, which `.env.example` did not declare. | Both are declared now, together with the new log-management variables. |

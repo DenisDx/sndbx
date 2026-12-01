@@ -3,15 +3,16 @@
 
 The root config is parsed with aiset's source-preserving parser, so quoted and
 unquoted ${VAR} placeholders are written to the overlay unchanged. The root
-keeps `run_at_startup`; every other sandbox field moves to the overlay.
+keeps `run_at_startup` and explicit per-VM `backup` overrides; every other
+sandbox field moves to the overlay.
 
 Usage:
     python scripts/migrate_sandbox_overlays.py --dry-run
     python scripts/migrate_sandbox_overlays.py --write-overlays
     python scripts/migrate_sandbox_overlays.py --trim-root [--overrides FILE]
 
-`--trim-root` replaces every root `sandboxes.items.<id>` with
-`{ run_at_startup: <current> }` through aiset, after taking a manual backup.
+`--trim-root` reduces every root `sandboxes.items.<id>` to its startup and
+backup overrides through aiset, after taking a manual backup.
 """
 
 from __future__ import annotations
@@ -141,7 +142,9 @@ def build_overlays(root_config: dict[str, Any], effective: dict[str, Any]) -> di
         if directory is None:
             raise SystemExit(f"no images/<dir> found for sandbox {sandbox_id!r}")
         overlay_sandbox = {
-            key: value for key, value in sandbox.items() if key != "run_at_startup"
+            key: value
+            for key, value in sandbox.items()
+            if key not in {"run_at_startup", "backup"}
         }
         grouped[directory][sandbox_id] = overlay_sandbox
     return {
@@ -228,7 +231,7 @@ def import_startup_overrides(root: Path = ROOT, dry_run: bool = False) -> None:
 
 
 def trim_root_at(root: Path, dry_run: bool) -> None:
-    """Reduce every root sandbox entry to {run_at_startup: <current>}.
+    """Reduce root sandbox entries to startup and backup overrides.
 
     aiset refuses a whole-object set that would drop commented members, so this
     one-time migration edits the source spans of the sandbox objects directly.
@@ -256,7 +259,12 @@ def trim_root_at(root: Path, dry_run: bool) -> None:
             print(f"skip: node not found for {sandbox_id!r}")
             continue
         enabled = bool(sandbox.get("run_at_startup", False)) if isinstance(sandbox, dict) else False
-        value_text = "{ run_at_startup: " + ("true" if enabled else "false") + " }"
+        preserved = {
+            "run_at_startup": enabled,
+        }
+        if isinstance(sandbox, dict) and "backup" in sandbox:
+            preserved["backup"] = sandbox["backup"]
+        value_text = to_json5(preserved)
         replacements.append((node.start, node.end, value_text))
     print(f"{'would trim' if dry_run else 'trim'} {len(replacements)} root sandbox entries")
     if dry_run:

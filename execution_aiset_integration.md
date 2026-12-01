@@ -40,7 +40,7 @@ Pinned aiset revision: `cbb74c7d8cc1a1f3bb10f0661f6bc00514982cab` (`0.1.0`).
     generic unignore was rejected because the image directories are separate
     Git repositories and the root would expose them as nested repos.
 - `.dockerignore`: replaced `config.sndbx.json5` with `sndbx.overlay.json5` in
-  `clawvm`, `denis_obsidian_assistant`, `open-webui` and `paperclip`.
+  `clawvm`, `example_local_image`, `open-webui` and `paperclip`.
 - Added aiset sidecar ignores (`sndbx.overlay.json5.lock`, `.back*`,
   `.conflicted.*.back`) to the root `.gitignore` and to each nested image
   repository that owns an overlay.
@@ -72,7 +72,7 @@ Pinned aiset revision: `cbb74c7d8cc1a1f3bb10f0661f6bc00514982cab` (`0.1.0`).
 - Generated **8 overlay files for 9 sandbox ids**:
   - `default_sandbox_1`: `sandbox-1`, `default-sandbox-1`;
   - `mcp_toolbox_1`: `mcp-toolbox-1`;
-  - `langvm`, `aibusiness`, `clawvm`, `denis_obsidian_assistant`,
+  - `langvm`, `aibusiness`, `clawvm`, `example_local_image`,
     `open-webui`, `paperclip`.
 - `aibusiness` was generated from the current root, not from the stale
   `images/aibusiness/config.sndbx.json5` (which declared `langvm`).

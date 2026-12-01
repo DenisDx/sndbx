@@ -392,15 +392,43 @@
             description: "Per-VM image backup schedule",
             children: {
               enabled: { type: "bool", description: "Enable the backup job" },
+              directory: { type: "string", description: "Backup root directory" },
               interval_hours: {
                 type: "int",
                 description: "Hours between backups",
                 minimum: 1,
               },
+              daily_at_utc: {
+                type: "string",
+                description: "Daily UTC schedule as HH:MM; alternative to interval_hours",
+              },
               full_every: {
                 type: "int",
                 description: "Run a full backup every N jobs",
                 minimum: 1,
+              },
+              min_free_gib: {
+                type: "int",
+                description: "Required free destination GiB before starting",
+                minimum: 0,
+              },
+              warn_vm_data_gib: {
+                type: "int",
+                description: "Persistent VM data warning threshold in GiB",
+                minimum: 0,
+              },
+              retention_count: {
+                type: "int",
+                description: "Published portable archives to retain",
+                minimum: 1,
+              },
+              include_scripts_and_external_files: {
+                type: "bool",
+                description: "Back up the whole image context and external mounts for clean-host restore",
+              },
+              script: {
+                type: "string",
+                description: "Image-relative isolated portable archive writer",
               },
             },
           },

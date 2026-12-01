@@ -76,13 +76,44 @@ class BackupSettingsValidationTests(unittest.TestCase):
         self.assertEqual(settings.interval_hours, 12)
         self.assertEqual(settings.full_every, 3)
 
+    def test_resolves_portable_defaults_and_daily_override(self) -> None:
+        """Inherit root defaults while a VM's daily schedule replaces interval mode."""
+        settings = BackupSettings.from_config(
+            {
+                "enabled": True,
+                "daily_at_utc": "03:15",
+                "include_scripts_and_external_files": True,
+                "script": "portable.sh",
+            },
+            {
+                "directory": "/var/backups/sndbx",
+                "interval_hours": 24,
+                "min_free_gib": 80,
+                "warn_vm_data_gib": 40,
+            },
+        )
+        self.assertEqual(settings.directory, "/var/backups/sndbx")
+        self.assertEqual(settings.daily_at_utc, "03:15")
+        self.assertEqual(settings.min_free_gib, 80)
+        self.assertEqual(settings.warn_vm_data_gib, 40)
+        self.assertTrue(settings.include_scripts_and_external_files)
+        self.assertEqual(settings.script, "portable.sh")
+
+    def test_rejects_two_schedule_selectors_in_same_layer(self) -> None:
+        """Reject an ambiguous VM calendar and interval override."""
+        with self.assertRaises(Exception):
+            BackupSettings.from_config({
+                "daily_at_utc": "03:00",
+                "interval_hours": 24,
+            })
+
 
 class LocalImageIdSafetyTests(unittest.TestCase):
     """Verify path-traversal-style identifiers are rejected."""
 
     def test_accepts_typical_identifier(self) -> None:
         """Allow a normal directory name component."""
-        self.assertTrue(is_safe_local_image_id("denis_obsidian_assistant"))
+        self.assertTrue(is_safe_local_image_id("example_local_image"))
 
     def test_rejects_empty_string(self) -> None:
         """Reject an empty identifier."""
@@ -177,7 +208,7 @@ class BackupManagerSchedulingTests(unittest.TestCase):
                 "root": str(root),
                 "sandboxes": {"items": {"s1": {
                     "image": "demo:latest",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -195,7 +226,7 @@ class BackupManagerSchedulingTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "good",
                     "local_image_id": "../escape",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -283,7 +314,7 @@ class BackupManagerRunTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -321,7 +352,7 @@ class BackupManagerRunTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -360,7 +391,7 @@ class BackupManagerRunTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -387,7 +418,7 @@ class BackupManagerRunTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -465,7 +496,7 @@ class BackupManagerConcurrencyTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -516,7 +547,7 @@ class BackupManagerTarErrorTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -573,7 +604,7 @@ class BackupManagerSchedulerIntegrationTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -614,7 +645,7 @@ class BackupManagerSnapshotProtectionTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -663,7 +694,7 @@ class BackupManagerSnapshotProtectionTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -709,7 +740,7 @@ class BackupManagerRestoreChainTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()
@@ -770,7 +801,7 @@ class BackupManagerPerImageLockTests(unittest.TestCase):
                 "root": str(root),
                 "sandboxes": {"items": {
                     "a": {"image": "demo", "local_image_id": "demo",
-                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7}},
+                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0}},
                 }},
             }
             manager.reconfigure()
@@ -810,7 +841,7 @@ class BackupManagerSameImageDeduplicationTests(unittest.TestCase):
                 "root": str(root),
                 "sandboxes": {"items": {
                     "a": {"image": "demo", "local_image_id": "demo",
-                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7}},
+                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0}},
                     "b": {"image": "demo:latest", "local_image_id": "demo",
                           "backup": {"enabled": True, "interval_hours": 12, "full_every": 3}},
                 }},
@@ -833,9 +864,9 @@ class BackupManagerSameImageDeduplicationTests(unittest.TestCase):
                 "root": str(root),
                 "sandboxes": {"items": {
                     "a": {"image": "demo", "local_image_id": "demo",
-                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7}},
+                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0}},
                     "b": {"image": "demo", "local_image_id": "demo",
-                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7}},
+                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0}},
                 }},
             }
             manager.reconfigure()
@@ -860,11 +891,11 @@ class BackupManagerSameImageDeduplicationTests(unittest.TestCase):
                 "root": str(root),
                 "sandboxes": {"items": {
                     "a": {"image": "demo", "local_image_id": "demo",
-                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7}},
+                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0}},
                     "b": {"image": "demo", "local_image_id": "demo",
-                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7}},
+                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0}},
                     "c": {"image": "demo", "local_image_id": "demo",
-                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7}},
+                          "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0}},
                 }},
             }
 
@@ -908,7 +939,7 @@ class BackupManagerChainMetadataTests(unittest.TestCase):
                 "sandboxes": {"items": {"s1": {
                     "image": "demo",
                     "local_image_id": "demo",
-                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                    "backup": {"enabled": True, "interval_hours": 24, "full_every": 7, "min_free_gib": 0},
                 }}},
             }
             manager.reconfigure()

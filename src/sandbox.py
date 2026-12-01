@@ -1069,10 +1069,12 @@ pkill -x sshd || true
             return False, runtime_error
         runtime_command = [] if sandbox_cfg.get('runtime_contract') else ['sleep', 'infinity']
         rootfs_args = ['--read-only'] if self._as_bool(sandbox_cfg.get('read_only_rootfs', False)) else []
+        stop_timeout = str(self._stop_grace_seconds(sandbox_cfg))
 
         base_cmd = [
             'run',
             '--name', f'sndbx-{sandbox_id}',
+            '--stop-timeout', stop_timeout,
             '--runtime', kata_runtime,
             '-m', memory,
             '--cpus', str(cpus),
@@ -1097,6 +1099,7 @@ pkill -x sshd || true
             cmd_with_disk_limit = [
                 'run',
                 '--name', f'sndbx-{sandbox_id}',
+                '--stop-timeout', stop_timeout,
                 '--runtime', kata_runtime,
                 '-m', memory,
                 '--cpus', str(cpus),
@@ -1176,13 +1179,11 @@ pkill -x sshd || true
             )
             if not hook_ok:
                 if sandbox_cfg.get('runtime_contract'):
-                    self._run_docker_cmd(['rm', '-f', f'sndbx-{sandbox_id}'])
-                    return False, f"image hook failed: {hook_msg}"
+                    return self._rollback_start(sandbox_id, f"image hook failed: {hook_msg}", created=True)
                 logger.warning("image hook failed for sandbox '%s': %s", sandbox_id, hook_msg)
             runtime_ok, runtime_error = self._validate_runtime_start(sandbox_id, sandbox_cfg, hook_msg)
             if not runtime_ok:
-                self._run_docker_cmd(['rm', '-f', f'sndbx-{sandbox_id}'])
-                return False, runtime_error
+                return self._rollback_start(sandbox_id, runtime_error, created=True)
 
         return success, output
 
@@ -1207,33 +1208,48 @@ pkill -x sshd || true
             hook_ok, hook_msg = self._run_image_hook(sandbox_id, sandbox_cfg, hook_name='on_system_start')
             if not hook_ok:
                 if sandbox_cfg.get('runtime_contract'):
-                    self._run_docker_cmd(['stop', f'sndbx-{sandbox_id}'])
-                    return False, f"image hook failed: {hook_msg}"
+                    return self._rollback_start(sandbox_id, f"image hook failed: {hook_msg}", created=False)
                 logger.warning("image hook failed on start for sandbox '%s': %s", sandbox_id, hook_msg)
             runtime_ok, runtime_error = self._validate_runtime_start(sandbox_id, sandbox_cfg, hook_msg)
             if not runtime_ok:
-                self._run_docker_cmd(['stop', f'sndbx-{sandbox_id}'])
-                return False, runtime_error
+                return self._rollback_start(sandbox_id, runtime_error, created=False)
         return success, output
 
-    def stop_sandbox(self, sandbox_id: str) -> tuple[bool, str]:
-        """Stop a running sandbox with its configured grace period.
-
-        input: sandbox id
-        output: (success, output)
-        """
-        sandbox_cfg = self.sandbox_configs.get(sandbox_id, {})
+    @staticmethod
+    def _stop_grace_seconds(sandbox_cfg: Dict[str, Any]) -> int:
+        """Return the Docker stop timeout in seconds for a sandbox configuration."""
         try:
             stop_grace_seconds = int(sandbox_cfg.get('stop_grace_seconds', 30))
         except (TypeError, ValueError):
             stop_grace_seconds = 30
-        stop_grace_seconds = max(1, min(stop_grace_seconds, 3600))
+        return max(1, min(stop_grace_seconds, 3600))
+
+    def _rollback_start(self, sandbox_id: str, error: str, *, created: bool) -> tuple[bool, str]:
+        """Stop after a failed contract check; remove only a newly created, stopped container."""
+        stopped, message = self._stop_container(sandbox_id)
+        if not stopped:
+            return False, f"{error}; rollback stop failed: {message}"
+        if created:
+            removed, message = self._run_docker_cmd(['rm', f'sndbx-{sandbox_id}'])
+            if not removed:
+                return False, f"{error}; rollback removal failed: {message}"
+        return False, error
+
+    def _stop_container(self, sandbox_id: str) -> tuple[bool, str]:
+        """Stop the named sandbox with its grace period; return the Docker result."""
+        stop_grace_seconds = self._stop_grace_seconds(self.sandbox_configs.get(sandbox_id, {}))
         success, output = self._run_docker_cmd(
             ['stop', '--time', str(stop_grace_seconds), f'sndbx-{sandbox_id}'],
             timeout=stop_grace_seconds + 30,
         )
         if success:
             logger.info(f"Stopped sandbox {sandbox_id} after up to {stop_grace_seconds}s")
+        return success, output
+
+    def stop_sandbox(self, sandbox_id: str) -> tuple[bool, str]:
+        """Stop the named sandbox and discard only a disposable layer; return the result."""
+        sandbox_cfg = self.sandbox_configs.get(sandbox_id, {})
+        success, output = self._stop_container(sandbox_id)
         if not success or self._is_persistent(sandbox_cfg):
             return success, output
         removed, remove_output = self._run_docker_cmd(['rm', '-f', f'sndbx-{sandbox_id}'])

@@ -88,6 +88,24 @@ class AptMirrorConfigurationTests(unittest.TestCase):
         create_command = manager._run_docker_cmd.call_args_list[0].args[0]
         self.assertIn("--read-only", create_command)
 
+    def test_existing_hook_timeout_respects_grace_and_preserves_layer(self) -> None:
+        """Allow the guest to drain after a timeout without removing its existing layer."""
+        manager = self._create_manager({"runtime_contract": {"version": 1}, "stop_grace_seconds": 360})
+        manager.get_status = Mock(return_value=SimpleNamespace(running=False))
+        manager._run_image_hook.return_value = (False, "Command timed out")
+        self.assertEqual(manager.start_sandbox("test"), (False, "image hook failed: Command timed out"))
+        manager._run_docker_cmd.assert_called_with(["stop", "--time", "360", "sndbx-test"], timeout=390)
+
+    def test_failed_creation_does_not_force_remove_after_failed_stop(self) -> None:
+        """Return both errors and keep the new container when rollback cannot stop it."""
+        manager = self._create_manager({"runtime_contract": {"version": 1}, "stop_grace_seconds": 360})
+        manager._validate_runtime_start = Mock(return_value=(False, "not ready"))
+        manager._run_docker_cmd.side_effect = [(True, "created"), (False, "daemon unavailable")]
+        self.assertEqual(manager.create_sandbox("test"), (False, "not ready; rollback stop failed: daemon unavailable"))
+        cmd = manager._run_docker_cmd.call_args_list[0].args[0]
+        self.assertEqual(cmd[cmd.index("--stop-timeout") + 1], "360")
+        manager._run_docker_cmd.assert_called_with(["stop", "--time", "360", "sndbx-test"], timeout=390)
+
     def test_declared_tmpfs_paths_are_added_to_docker_command(self) -> None:
         """Mount only configured absolute tmpfs directories."""
         manager = self._create_manager({
@@ -618,20 +636,20 @@ class AptMirrorConfigurationTests(unittest.TestCase):
         """Use local_image_id when a Docker tag differs from the image folder."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / "images" / "denis_obsidian_assistant").mkdir(parents=True)
+            (root / "images" / "example_local_image").mkdir(parents=True)
             manager = DockerSandboxManager({
                 "root": str(root),
                 "sandboxes": {"items": {
                     "assistant": {
-                        "image": "denis-obsidian-assistant:latest",
-                        "local_image_id": "denis_obsidian_assistant",
+                        "image": "example-local-image:latest",
+                        "local_image_id": "example_local_image",
                     },
                 }},
             })
 
-            local_image_id = manager._local_image_id_for_ref("denis-obsidian-assistant:latest")
+            local_image_id = manager._local_image_id_for_ref("example-local-image:latest")
 
-        self.assertEqual(local_image_id, "denis_obsidian_assistant")
+        self.assertEqual(local_image_id, "example_local_image")
 
 
 if __name__ == "__main__":

@@ -23,7 +23,6 @@ for the subsequent high-priority backup, SSH and host control findings.
 | T2 | Extend `uninstall.sh` to remove the `kata-acl` runtime and the `aiset` submodule. | Both are host-level or VCS-level state; the removal needs an explicit confirmation. |
 | T3 | Add a live check for `mcp_proxy_call` against the `mcp_toolbox_1` image. | The proxy is unit-tested against a fake backend; the toolbox sandbox is stopped in the reference installation, so the live path was not exercised. |
 | T4 | Clean up the inherited `aibusiness` compose file. | `images/aibusiness/docker-compose.yml` still names `image: langvm:latest` and `container_name: langvm-app`. Owned by the image repository, not by the root repository. |
-| T5 | Give the `denis_obsidian_assistant` fork a clean history path. | It still points at the `clawvm` upstream and carries uncommitted local customizations. It must never be committed or pushed as-is; the local changes are intentional. |
 
 ### P2 — product
 

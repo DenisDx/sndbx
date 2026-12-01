@@ -42,7 +42,7 @@ provisioned root helper, not the Web UI or the guest hook.
 | JSON-RPC envelope | HTTP/SSE transport → token and `envid` → configured sandbox → handler → Docker or a published guest backend → JSON-RPC result. Guest MCP calls use a distinct TCP/JSONL handshake. |
 | Web UI session cookie | The token digest identifies an expiring file in `sessions/`. SSH allocations persist separately in `data/ssh_allocations.json`; neither store is a configuration overlay. |
 | Monitor request | Docker stats, guest probes and host readings become per-sandbox samples and a bounded in-memory history; the browser renders the result. |
-| Scheduled backup | Per-image settings select a source and schedule. GNU tar produces full/incremental archives; the snapshot and chain metadata guide later runs. The helper stages and atomically publishes from a root-controlled directory and never promotes failed output. |
+| Scheduled backup | Inherited global/image/root VM settings select a destination and schedule. The default backend produces incremental GNU tar chains. Portable mode cold-stops one VM and uses an isolated read-only reader to archive its whole image plus approved external mounts; sndbx verifies, stages and atomically publishes. Dashboard status exposes source/archive sizes and space warnings. |
 | Diagnostic retention | Log, request-log and rotation operations share one lock. Wiping streams retained entries, preserves open inodes and also expires rotated JSONL files. MCP payload recording is opt-in; metadata is the default. |
 
 For detailed contracts see [Interfaces](docs/INTERFACES.md),

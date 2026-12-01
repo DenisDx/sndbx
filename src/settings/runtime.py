@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .aiset_path import ensure_aiset
 
@@ -60,6 +61,7 @@ class SettingsRuntime:
         self.overlays: List[OverlayDocument] = []
         self._legacy_startup_fallback: Dict[str, bool] = {}
         self._started = False
+        self._config_callbacks: List[Callable[[], None]] = []
 
     def start(self) -> "SettingsRuntime":
         """Register, validate and merge every document; idempotent."""
@@ -261,6 +263,57 @@ class SettingsRuntime:
         self._set_runtime_startup(sandbox_id, enabled)
         return result
 
+    def apply_backup_enabled(self, sandbox_id: str, enabled: bool, principal: Principal) -> Any:
+        """Write only the per-VM backup enable flag with revision checks."""
+        if self.service is None:
+            raise ConfigError("Settings runtime is not started")
+        current = self.service.reread("main")
+        existing = (
+            current.effective.get("sandboxes", {})
+            .get("items", {})
+            .get(sandbox_id, {})
+            .get("backup", {})
+        )
+        backup_value = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+        backup_value["enabled"] = bool(enabled)
+        operation = {
+            "op": "set",
+            "path": f"/sandboxes/items/{sandbox_id}/backup",
+            "value_text": json.dumps(backup_value),
+        }
+        try:
+            result = self.service.apply_operations(
+                "main",
+                [operation],
+                expected_revision=current.revision,
+                expected_descriptor_revision=current.descriptor_revision,
+                principal=principal,
+            )
+        except RevisionConflict:
+            current = self.service.reread("main")
+            existing = (
+                current.effective.get("sandboxes", {})
+                .get("items", {})
+                .get(sandbox_id, {})
+                .get("backup", {})
+            )
+            backup_value = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+            backup_value["enabled"] = bool(enabled)
+            operation["value_text"] = json.dumps(backup_value)
+            result = self.service.apply_operations(
+                "main",
+                [operation],
+                expected_revision=current.revision,
+                expected_descriptor_revision=current.descriptor_revision,
+                principal=principal,
+            )
+        return result
+
+    def on_config_changed(self, callback: Callable[[], None]) -> None:
+        """Register a synchronous callback for effective configuration saves."""
+        if callback not in self._config_callbacks:
+            self._config_callbacks.append(callback)
+
     def _set_runtime_startup(self, sandbox_id: str, enabled: bool) -> None:
         """Update one merged in-memory value after a committed write."""
         sandbox = self.config.get("sandboxes", {}).get("items", {}).get(sandbox_id)
@@ -273,13 +326,17 @@ class SettingsRuntime:
             return
         document = str(event.get("document", ""))
         changed = [str(path) for path in event.get("changed_paths", [])]
-        if document != "main":
+        if document != "main" and document not in {overlay.document_id for overlay in self.overlays}:
             return
+        root_effective = self.service.reread("main").effective
+        overlay_effective = {
+            overlay.document_id: self.service.reread(overlay.document_id).effective
+            for overlay in self.overlays
+        }
+        self.config = merge_runtime(root_effective, overlay_effective)
         if any(path == "/logging" or path.startswith("/logging/") for path in changed):
-            effective = self.service.reread("main").effective
+            effective = root_effective
             configure_logging(effective, str(self.root_dir))
-            if isinstance(effective.get("logging"), dict):
-                self.config["logging"] = copy.deepcopy(effective["logging"])
         for path in changed:
             parts = path.strip("/").split("/")
             if len(parts) == 4 and parts[0] == "sandboxes" and parts[1] == "items" and parts[3] == "run_at_startup":
@@ -287,6 +344,8 @@ class SettingsRuntime:
                 sandbox = effective.get("sandboxes", {}).get("items", {}).get(parts[2], {})
                 if "run_at_startup" in sandbox:
                     self._set_runtime_startup(parts[2], bool(sandbox["run_at_startup"]))
+        for callback in list(self._config_callbacks):
+            callback()
 
 
 _RUNTIMES: Dict[str, SettingsRuntime] = {}

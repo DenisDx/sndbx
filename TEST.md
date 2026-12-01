@@ -113,7 +113,7 @@ Run focused suites when changing a specific subsystem:
 
 ```bash
 # Backup manager and scheduler
-PYTHONPATH=src venv/bin/python -m unittest tests/test_backup.py -v
+PYTHONPATH=src venv/bin/python -m unittest tests.test_backup tests.test_backup_v2 -v
 
 # Sandbox lifecycle, Kata, mounts, images, and runtime contracts
 PYTHONPATH=src venv/bin/python -m unittest tests/test_sandbox_apt_mirror.py -v
@@ -260,7 +260,12 @@ config = {
             "demo": {
                 "image": "demo:latest",
                 "local_image_id": "demo",
-                "backup": {"enabled": True, "interval_hours": 24, "full_every": 7},
+                "backup": {
+                    "enabled": True,
+                    "interval_hours": 24,
+                    "full_every": 7,
+                    "min_free_gib": 0,
+                },
             },
         },
     },
@@ -308,6 +313,32 @@ Alternatively, select the optional helper step during `./install.sh`, or run
 There must be no password prompt during the later backup run. The scheduler
 invokes the installed root-owned helper with `sudo -n`; the helper reads the
 configured image and creates its archive without changing VM ACLs.
+
+For a `daily_at_utc` job, confirm the dashboard shows the next UTC slot.
+Toggle a VM backup twice and confirm the VM process is not restarted. Raise a
+temporary destination reserve above available bytes and confirm the job fails
+before stopping the VM and renders the red dashboard banner.
+
+## 5.1 Portable Backup and Clean-Host Restore
+
+Create a small disposable VM and enable
+`include_scripts_and_external_files`. Confirm that the job stops only that VM,
+archives an external bind and the complete image context, resumes an
+originally running VM, and leaves an originally stopped VM stopped. The
+archive must contain `manifest.json` and omit only the image's documented
+recovery directories and caches.
+
+Copy it to a clean sndbx checkout whose `images/` contains only
+`default_sandbox_1/` and `mcp_toolbox_1/`, then run:
+
+```bash
+sudo ./venv/bin/python scripts/restore_backup.py \
+  /path/to/portable.tar.gz --root "$PWD"
+```
+
+Expected: the missing image and sandbox registration are created, host paths
+are remapped, UID/GID/ACL/xattr metadata and untracked files survive, and the
+restored VM starts. A conflicting target or unsafe member must overwrite no file.
 
 ## 6. Manual Backup Restore Test
 
@@ -499,19 +530,20 @@ sandbox:
 4. Stop it through sndbx and confirm the status changes to stopped.
 5. Start it again and verify Console remains usable.
 
-For the Denis Obsidian Assistant, additionally verify:
+For an optional application image with an HTTP/HTTPS control service, set the
+local `SANDBOX_ID`, `GATEWAY_PORT`, and `HTTPS_URL` variables, then verify:
 
 ```bash
-docker exec sndbx-denis-obsidian-assistant \
-  sh -lc 'ss -ltn "sport = :18789"; openclaw gateway status --deep'
+docker exec "sndbx-${SANDBOX_ID}" \
+  sh -lc 'ss -ltn "sport = :'"${GATEWAY_PORT}"'"; application-health'
 
 curl --silent --show-error --insecure --max-time 15 \
   --output /dev/null --write-out 'https_status=%{http_code}\n' \
-  https://192.168.1.111:11443/
+  "${HTTPS_URL}"
 ```
 
-Expected result: Gateway listens on `127.0.0.1:18789`, its connectivity probe
-is successful, and HTTPS returns `200`.
+Expected result: the application listens on its configured loopback port, its
+connectivity probe succeeds, and `${HTTPS_URL}` returns `200`.
 
 ## 12. Test Result Record
 

@@ -9,6 +9,8 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
+import posixpath
 import threading
 import time
 from dataclasses import dataclass
@@ -35,20 +37,59 @@ class BackupSettings:
     """Validated per-sandbox backup settings."""
 
     enabled: bool
-    interval_hours: int
-    full_every: int
+    interval_hours: int = 24
+    full_every: int = 7
+    directory: str = "./backup"
+    daily_at_utc: str = ""
+    min_free_gib: int = 50
+    warn_vm_data_gib: int = 50
+    retention_count: int = 3
+    include_scripts_and_external_files: bool = False
+    script: str = ""
 
     @classmethod
-    def from_config(cls, value: Any) -> "BackupSettings":
+    def from_config(cls, value: Any, defaults: Any = None) -> "BackupSettings":
         """Parse and validate a `backup` configuration block.
 
         input: raw config value (typically None or dict)
         output: BackupSettings instance with safe defaults
         """
-        if value is None:
-            return cls(enabled=False, interval_hours=24, full_every=7)
-        if not isinstance(value, dict):
+        if defaults is not None and not isinstance(defaults, dict):
+            raise BackupError("backup defaults must be an object")
+        if value is not None and not isinstance(value, dict):
             raise BackupError("backup must be an object")
+        vm_has_daily = isinstance(value, dict) and "daily_at_utc" in value
+        vm_has_interval = isinstance(value, dict) and "interval_hours" in value
+        if vm_has_daily and vm_has_interval:
+            raise BackupError("backup.daily_at_utc and backup.interval_hours cannot both be set")
+        if isinstance(defaults, dict) and "daily_at_utc" in defaults and "interval_hours" in defaults:
+            raise BackupError("backup.daily_at_utc and backup.interval_hours cannot both be set in defaults")
+        merged: Dict[str, Any] = {
+            "enabled": False,
+            "interval_hours": 24,
+            "full_every": 7,
+            "directory": "./backup",
+            "daily_at_utc": "",
+            "min_free_gib": 50,
+            "warn_vm_data_gib": 50,
+            "retention_count": 3,
+            "include_scripts_and_external_files": False,
+            "script": "",
+        }
+        if isinstance(defaults, dict):
+            if "daily_at_utc" in defaults or "interval_hours" in defaults:
+                merged.pop("daily_at_utc", None)
+                merged.pop("interval_hours", None)
+            merged.update(defaults)
+        if isinstance(value, dict):
+            if "daily_at_utc" in value or "interval_hours" in value:
+                merged.pop("daily_at_utc", None)
+                merged.pop("interval_hours", None)
+            merged.update(value)
+        merged.setdefault("interval_hours", 24)
+        merged.setdefault("daily_at_utc", "")
+
+        value = merged
 
         enabled = value.get("enabled", False)
         if not isinstance(enabled, bool):
@@ -66,7 +107,49 @@ class BackupSettings:
         if full_every <= 0:
             raise BackupError("backup.full_every must be a positive integer")
 
-        return cls(enabled=enabled, interval_hours=interval_hours, full_every=full_every)
+        directory = value.get("directory", "./backup")
+        if not isinstance(directory, str) or not directory.strip():
+            raise BackupError("backup.directory must be a non-empty string")
+        daily_at_utc = value.get("daily_at_utc", "")
+        if not isinstance(daily_at_utc, str) or (
+            daily_at_utc and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", daily_at_utc)
+        ):
+            raise BackupError("backup.daily_at_utc must be HH:MM in UTC")
+        min_free_gib = value.get("min_free_gib", 50)
+        warn_vm_data_gib = value.get("warn_vm_data_gib", 50)
+        retention_count = value.get("retention_count", 3)
+        for name, raw in (
+            ("backup.min_free_gib", min_free_gib),
+            ("backup.warn_vm_data_gib", warn_vm_data_gib),
+        ):
+            if not isinstance(raw, int) or isinstance(raw, bool) or raw < 0:
+                raise BackupError(f"{name} must be a non-negative integer")
+        if (
+            not isinstance(retention_count, int)
+            or isinstance(retention_count, bool)
+            or retention_count < 1
+        ):
+            raise BackupError("backup.retention_count must be a positive integer")
+        include_portable = value.get("include_scripts_and_external_files", False)
+        if not isinstance(include_portable, bool):
+            raise BackupError("backup.include_scripts_and_external_files must be a boolean")
+        script = value.get("script", "")
+        if not isinstance(script, str):
+            raise BackupError("backup.script must be a string")
+        if script and (Path(script).is_absolute() or ".." in Path(script).parts):
+            raise BackupError("backup.script must be relative to the image directory")
+        return cls(
+            enabled=enabled,
+            interval_hours=interval_hours,
+            full_every=full_every,
+            directory=directory.strip(),
+            daily_at_utc=daily_at_utc,
+            min_free_gib=min_free_gib,
+            warn_vm_data_gib=warn_vm_data_gib,
+            retention_count=retention_count,
+            include_scripts_and_external_files=include_portable,
+            script=script.strip(),
+        )
 
 
 @dataclass
@@ -79,6 +162,16 @@ class BackupJob:
     source_dir: Path
     backup_dir: Path
     next_run: float
+
+
+@dataclass
+class PortableSource:
+    """One read-only source exposed to an isolated backup writer."""
+
+    kind: str
+    name: str
+    host_path: Path
+    guest_path: str
 
 
 @dataclass
@@ -187,6 +280,7 @@ class BackupManager:
         tar_binary: Optional[str] = None,
         backup_helper_path: Optional[str] = None,
         backup_state_root: str = "/var/lib/sndbx-backup",
+        config_provider: Any = None,
     ) -> None:
         """Store config, resolved root, and sandbox manager reference."""
         self.config = config or {}
@@ -194,6 +288,7 @@ class BackupManager:
         self.root_dir = Path(root).resolve()
         self.images_dir = self.root_dir / "images"
         self.backup_root = self.root_dir / "backup"
+        self.config_provider = config_provider
         self.sandbox_manager = sandbox_manager
         self.tar_binary = tar_binary
         self.backup_helper_path = backup_helper_path
@@ -203,11 +298,392 @@ class BackupManager:
         self._rejected: Dict[str, str] = {}
         self._rejected_locks: Dict[str, str] = {}
         self._shared_sandboxes: Dict[str, List[str]] = {}
+        self._last_results: Dict[str, BackupResult] = {}
+        self._size_cache: Dict[str, Tuple[float, int, Optional[str]]] = {}
+        self._wake_event = asyncio.Event()
 
     @property
     def jobs(self) -> Dict[str, BackupJob]:
         """Return the currently scheduled backup jobs."""
         return dict(self._jobs)
+
+    def _resolve_backup_root(self, configured: str) -> Path:
+        """Resolve the configured backup root without traversing symlinks."""
+        expanded = Path(configured).expanduser()
+        root = expanded if expanded.is_absolute() else self.root_dir / expanded
+        current = Path(root.anchor) if root.is_absolute() else Path.cwd()
+        for part in root.parts[1:] if root.is_absolute() else root.parts:
+            current = current / part
+            if current.exists() and current.is_symlink():
+                raise BackupError("backup directory path may not contain symbolic links")
+        resolved = root.resolve()
+        if resolved == self.root_dir or self.root_dir not in resolved.parents:
+            if not expanded.is_absolute():
+                raise BackupError("relative backup directory must stay below the sndbx root")
+        if root.exists() and root.is_symlink():
+            raise BackupError("backup directory may not be a symbolic link")
+        return resolved
+
+    @staticmethod
+    def _initial_next_run(settings: BackupSettings) -> float:
+        """Return the first monotonic deadline for an interval or UTC calendar job."""
+        if not settings.daily_at_utc:
+            return time.monotonic()
+        hour, minute = (int(part) for part in settings.daily_at_utc.split(":"))
+        now = datetime.now(timezone.utc)
+        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        return time.monotonic() + (target - now).total_seconds()
+
+    def _next_run_after(self, job: BackupJob, result_time: float) -> float:
+        """Return the next deadline after a completed scheduled attempt."""
+        if not job.settings.daily_at_utc:
+            return result_time + job.settings.interval_hours * 3600
+        hour, minute = (int(part) for part in job.settings.daily_at_utc.split(":"))
+        now = datetime.now(timezone.utc)
+        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        return result_time + (target - now).total_seconds()
+
+    def _free_space_error(self, job: BackupJob) -> Optional[str]:
+        """Return an actionable blocking message when the destination reserve is too low."""
+        threshold = job.settings.min_free_gib * 1024**3
+        probe = job.backup_dir
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            free = shutil.disk_usage(probe).free
+        except OSError as error:
+            return f"cannot measure backup destination space: {error}"
+        if free < threshold:
+            return (
+                f"insufficient backup space at {job.backup_dir}: "
+                f"{free} bytes free, {threshold} bytes required"
+            )
+        return None
+
+    def _uses_root_helper(self, job: BackupJob) -> bool:
+        """Return whether a job targets the one root helper's provisioned store."""
+        expected = (self.root_dir / "backup" / job.local_image_id).resolve()
+        return bool(self.backup_helper_path) and job.backup_dir == expected
+
+    def _directory_bytes(self, path: Path) -> int:
+        """Return allocated host bytes below a real directory without following links."""
+        if not path.is_dir() or path.is_symlink():
+            raise OSError(f"source is not a real directory: {path}")
+        total = 0
+        seen: set[Tuple[int, int]] = set()
+        pending = [path]
+        while pending:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    info = entry.stat(follow_symlinks=False)
+                    inode = (info.st_dev, info.st_ino)
+                    if entry.is_symlink() or inode in seen:
+                        continue
+                    seen.add(inode)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif stat.S_ISREG(info.st_mode):
+                        total += info.st_blocks * 512
+        return total
+
+    def _directory_bytes_reader(self, path: Path) -> int:
+        """Measure a foreign-owned tree in an isolated, read-only Docker reader."""
+        command = [
+            "docker", "run", "--rm", "--pull=never", "--log-driver", "none",
+            "--network", "none", "--read-only", "--cap-drop", "ALL",
+            "--cap-add", "DAC_OVERRIDE", "--security-opt", "no-new-privileges",
+            "--pids-limit", "32", "--memory", "128m",
+            "--mount", f"type=bind,src={path},dst=/input,readonly",
+            "--entrypoint", "/usr/bin/du", "ubuntu:22.04",
+            "--summarize", "--block-size=1", "/input",
+        ]
+        completed = subprocess.run(
+            command, capture_output=True, text=True, timeout=120, check=False
+        )
+        if completed.returncode != 0:
+            raise OSError(completed.stderr.strip() or "isolated directory reader failed")
+        raw = completed.stdout.split(None, 1)[0]
+        return int(raw)
+
+    def _portable_sources(self, job: BackupJob) -> List[PortableSource]:
+        """Return the whole image and approved external bind sources for portable backup."""
+        sources = [PortableSource("image", "image", job.source_dir, "/input/image")]
+        sandbox_cfg = self.config.get("sandboxes", {}).get("items", {}).get(job.sandbox_id, {})
+        external_index = 0
+        for row in sandbox_cfg.get("shared_directories", []):
+            if not isinstance(row, dict):
+                raise BackupError("portable backup has an invalid shared directory")
+            host_path = Path(str(row.get("host_path") or "")).expanduser()
+            if not host_path.is_absolute() or not host_path.exists():
+                if not row.get("required", True):
+                    continue
+                raise BackupError(f"required portable source is missing: {host_path}")
+            resolved = host_path.resolve()
+            if resolved == job.source_dir or job.source_dir in resolved.parents:
+                continue
+            external_index += 1
+            guest_path = str(row.get("guest_path") or "")
+            if not guest_path.startswith("/"):
+                raise BackupError("portable source guest path must be absolute")
+            sources.append(PortableSource(
+                "external",
+                f"external-{external_index}",
+                resolved,
+                guest_path,
+            ))
+        return sources
+
+    @staticmethod
+    def _portable_archive_basename(local_image_id: str, current: datetime) -> str:
+        """Return a collision-free portable full archive name."""
+        return f"{local_image_id}-{current.strftime('%Y-%m-%dT%H%M%S')}.{current.microsecond // 1000:03d}Z-portable.tar.gz"
+
+    def _portable_manifest(
+        self,
+        job: BackupJob,
+        sources: List[PortableSource],
+    ) -> Dict[str, Any]:
+        """Build the restore manifest without copying unrelated host configuration."""
+        sandbox_cfg = self.config.get("sandboxes", {}).get("items", {}).get(job.sandbox_id, {})
+        return {
+            "format": "sndbx-portable-vm-backup",
+            "version": 1,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "sandbox_id": job.sandbox_id,
+            "local_image_id": job.local_image_id,
+            "image_ref": sandbox_cfg.get("image"),
+            "allowed_symlink_roots": self._portable_guest_roots(job),
+            "root_registration": {
+                "run_at_startup": False,
+                "backup": {
+                    "enabled": job.settings.enabled,
+                    **(
+                        {"interval_hours": job.settings.interval_hours}
+                        if not job.settings.daily_at_utc
+                        else {"daily_at_utc": job.settings.daily_at_utc}
+                    ),
+                    "full_every": job.settings.full_every,
+                    "directory": job.settings.directory,
+                    "min_free_gib": job.settings.min_free_gib,
+                    "warn_vm_data_gib": job.settings.warn_vm_data_gib,
+                    "retention_count": job.settings.retention_count,
+                    "include_scripts_and_external_files": True,
+                    "script": job.settings.script,
+                },
+            },
+            "sources": [
+                {
+                    "kind": source.kind,
+                    "name": source.name,
+                    "guest_path": source.guest_path,
+                    "archive_path": source.name,
+                }
+                for source in sources
+            ],
+        }
+
+    def _portable_guest_roots(self, job: BackupJob) -> List[str]:
+        """Return guest mount roots whose absolute symlinks are valid inside this VM."""
+        sandbox_cfg = self.config.get("sandboxes", {}).get("items", {}).get(job.sandbox_id, {})
+        roots: List[str] = []
+        for row in sandbox_cfg.get("shared_directories", []):
+            if not isinstance(row, dict):
+                continue
+            host = Path(str(row.get("host_path") or "")).expanduser()
+            try:
+                resolved = host.resolve()
+            except OSError:
+                continue
+            if resolved == job.source_dir or job.source_dir in resolved.parents:
+                guest = str(row.get("guest_path") or "")
+                if guest.startswith("/") and guest not in roots:
+                    roots.append(guest)
+        return roots
+
+    def _run_portable_backup(
+        self,
+        job: BackupJob,
+        *,
+        current: datetime,
+        cancel_event: Optional[threading.Event],
+    ) -> BackupResult:
+        """Create and publish one cold, isolated, self-contained archive."""
+        started = time.monotonic()
+        was_running = False
+        name = self._portable_archive_basename(job.local_image_id, current)
+        final_path = job.backup_dir / name
+        temp_path = job.backup_dir / f".{name}.part"
+        outcome: Optional[BackupResult] = None
+        try:
+            status = self.sandbox_manager.get_status(job.sandbox_id)
+            was_running = bool(status.running)
+            if was_running:
+                ok, message = self.sandbox_manager.stop_sandbox(job.sandbox_id)
+                if not ok:
+                    raise BackupError(f"could not stop VM for cold backup: {message}")
+            sources = self._portable_sources(job)
+            script = (
+                job.source_dir / job.settings.script
+                if job.settings.script
+                else self.root_dir / "scripts" / "portable_vm_backup.sh"
+            )
+            if not script.is_file() or script.is_symlink():
+                raise BackupError(f"portable backup script is missing or unsafe: {script}")
+            with tempfile.NamedTemporaryFile(
+                mode="w", prefix=".sndbx-manifest-", suffix=".json",
+                dir=job.backup_dir, encoding="utf-8", delete=False,
+            ) as handle:
+                manifest_path = Path(handle.name)
+                json.dump(self._portable_manifest(job, sources), handle, sort_keys=True)
+                handle.write("\n")
+            command = [
+                "docker", "run", "--rm", "--pull=never", "--log-driver", "none",
+                "--network", "none", "--read-only", "--cap-drop", "ALL",
+                "--cap-add", "DAC_OVERRIDE",
+                "--security-opt", "no-new-privileges", "--pids-limit", "128",
+                "--memory", "1g", "--cpus", "1",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+                "--mount", f"type=bind,src={manifest_path},dst=/input/manifest.json,readonly",
+                "--mount", f"type=bind,src={script},dst=/input/backup.sh,readonly",
+            ]
+            for source in sources:
+                if source.kind == "image":
+                    command.extend(["--mount", f"type=bind,src={source.host_path},dst=/input/image,readonly"])
+                else:
+                    command.extend([
+                        "--mount",
+                        f"type=bind,src={source.host_path},dst=/input/{source.name},readonly",
+                    ])
+            command += ["--entrypoint", "/bin/bash", "ubuntu:22.04", "/input/backup.sh"]
+            with temp_path.open("wb") as output:
+                process = subprocess.Popen(
+                    command, stdout=output, stderr=subprocess.PIPE, start_new_session=True
+                )
+                deadline = time.monotonic() + 3600
+                while process.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._terminate_process(process)
+                        raise BackupError("portable backup cancelled")
+                    if time.monotonic() >= deadline:
+                        self._terminate_process(process)
+                        raise BackupError("portable backup timed out")
+                    time.sleep(0.05)
+                stderr = process.communicate()[1].decode("utf-8", errors="replace").strip()
+                if process.returncode != 0:
+                    raise BackupError(f"portable writer failed: {stderr or process.returncode}")
+            manifest_path.unlink(missing_ok=True)
+            self._verify_portable_archive(
+                temp_path, sources, self._portable_guest_roots(job)
+            )
+            if temp_path.stat().st_size == 0:
+                raise BackupError("portable writer produced an empty archive")
+            with temp_path.open("rb") as handle:
+                os.fsync(handle.fileno())
+            temp_path.replace(final_path)
+            self._prune_portable_archives(job, final_path)
+            size = final_path.stat().st_size
+            outcome = BackupResult(
+                archive_type="portable",
+                archive_path=final_path,
+                snapshot_path=Path(),
+                size_bytes=size,
+                duration_seconds=time.monotonic() - started,
+                success=True,
+            )
+        except (BackupError, OSError, subprocess.SubprocessError) as error:
+            outcome = BackupResult(
+                archive_type="portable",
+                archive_path=final_path,
+                snapshot_path=Path(),
+                size_bytes=0,
+                duration_seconds=time.monotonic() - started,
+                success=False,
+                message=str(error),
+            )
+        finally:
+            temp_path.unlink(missing_ok=True)
+            manifest = job.backup_dir.glob(".sndbx-manifest-*")
+            for path in manifest:
+                path.unlink(missing_ok=True)
+            if was_running:
+                ok, message = self.sandbox_manager.start_sandbox(job.sandbox_id)
+                if not ok:
+                    logger.error("Could not resume sandbox %s after backup: %s", job.sandbox_id, message)
+                    if outcome is not None:
+                        outcome.success = False
+                        outcome.message = f"{outcome.message}; could not resume VM: {message}".lstrip("; ")
+        return outcome or BackupResult(
+            archive_type="portable",
+            archive_path=final_path,
+            snapshot_path=Path(),
+            size_bytes=0,
+            duration_seconds=time.monotonic() - started,
+            success=False,
+            message="portable backup did not produce a result",
+        )
+
+    def _verify_portable_archive(
+        self,
+        path: Path,
+        sources: List[PortableSource],
+        allowed_guest_roots: List[str],
+    ) -> None:
+        """Verify required members and reject links or special files in a portable archive."""
+        import tarfile
+
+        with tarfile.open(path, mode="r:gz") as archive:
+            required = {"manifest.json", "image"}
+            required.update(source.name for source in sources if source.kind == "external")
+            found: set[str] = set()
+            for member in archive:
+                parts = Path(member.name).parts
+                if not parts or member.name.startswith("/") or ".." in parts:
+                    raise BackupError(f"unsafe archive member: {member.name}")
+                if member.issym() or member.islnk():
+                    target = Path(member.linkname)
+                    if member.islnk() and (target.is_absolute() or ".." in target.parts):
+                        raise BackupError(f"unsafe archive hard link: {member.name}")
+                    if (
+                        member.issym()
+                        and target.is_absolute()
+                        and not (
+                            any(
+                                target == Path(root) or Path(root) in target.parents
+                                for root in allowed_guest_roots
+                            )
+                            or target == Path("/usr")
+                            or Path("/usr") in target.parents
+                            or target == Path("/tmp")
+                            or Path("/tmp") in target.parents
+                        )
+                    ):
+                        raise BackupError(f"unsafe archive symlink: {member.name}")
+                    if member.issym() and not target.is_absolute():
+                        normalized = Path(posixpath.normpath(str(Path(member.name).parent / target)))
+                        if normalized == Path("..") or ".." in normalized.parts:
+                            raise BackupError(f"archive symlink escapes portable root: {member.name}")
+                if member.isdev() or member.isfifo():
+                    raise BackupError(f"unsafe archive special file: {member.name}")
+                if parts:
+                    found.add(parts[0])
+            missing = sorted(required - found)
+            if missing:
+                raise BackupError(f"portable archive is missing: {', '.join(missing)}")
+
+    def _prune_portable_archives(self, job: BackupJob, keep: Path) -> None:
+        """Retain the configured number of verified portable archives."""
+        archives = sorted(
+            job.backup_dir.glob(f"{job.local_image_id}-*-portable.tar.gz"),
+            key=lambda path: path.stat().st_mtime_ns,
+        )
+        for old in archives[:-max(1, job.settings.retention_count)]:
+            if old != keep:
+                old.unlink()
 
     def reconfigure(self) -> None:
         """Re-parse the current config and update the schedule.
@@ -215,7 +691,10 @@ class BackupManager:
         input: none (reads self.config)
         output: updated self._jobs / self._rejected maps and _shared_sandboxes
         """
+        if self.config_provider is not None:
+            self.config = self.config_provider()
         items = self.config.get("sandboxes", {}).get("items", {}) or {}
+        global_defaults = self.config.get("backup", {}) or {}
         new_jobs: Dict[str, BackupJob] = {}
         new_shared: Dict[str, List[str]] = {}
         canonical_by_image: Dict[str, str] = {}
@@ -226,7 +705,7 @@ class BackupManager:
         for sandbox_id, sandbox_cfg in items.items():
             backup_value = sandbox_cfg.get("backup")
             try:
-                settings = BackupSettings.from_config(backup_value)
+                settings = BackupSettings.from_config(backup_value, global_defaults)
             except BackupError as error:
                 self._rejected[sandbox_id] = error.message
                 logger.warning(
@@ -275,10 +754,24 @@ class BackupManager:
                 continue
 
             source_dir = (self.images_dir / local_image_id).resolve()
-            backup_dir = (self.backup_root / local_image_id).resolve()
+            try:
+                backup_root = self._resolve_backup_root(settings.directory)
+                backup_dir = (backup_root / local_image_id).resolve()
+                if backup_dir == backup_root or backup_root not in backup_dir.parents:
+                    raise BackupError("backup directory escapes configured root")
+                if backup_dir.exists() and backup_dir.is_symlink():
+                    raise BackupError("per-VM backup directory may not be a symbolic link")
+            except BackupError as error:
+                self._rejected[sandbox_id] = error.message
+                logger.warning("Sandbox '%s': invalid backup destination: %s", sandbox_id, error)
+                continue
 
             previous = self._jobs.get(sandbox_id)
-            next_run = previous.next_run if previous else time.monotonic()
+            next_run = (
+                previous.next_run
+                if previous and previous.settings == settings and previous.backup_dir == backup_dir
+                else self._initial_next_run(settings)
+            )
             new_jobs[sandbox_id] = BackupJob(
                 sandbox_id=sandbox_id,
                 local_image_id=local_image_id,
@@ -467,6 +960,136 @@ class BackupManager:
         """Return currently enabled backup jobs."""
         return list(self._jobs.values())
 
+    def notify_config_changed(self) -> None:
+        """Wake the scheduler so committed backup settings apply immediately."""
+        self._wake_event.set()
+
+    def status(self) -> Dict[str, Any]:
+        """Return cached VM size and backup health data for the dashboard."""
+        items = self.config.get("sandboxes", {}).get("items", {}) or {}
+        rows: Dict[str, Any] = {}
+        now = time.monotonic()
+        for sandbox_id, sandbox_cfg in items.items():
+            raw = sandbox_cfg.get("backup")
+            try:
+                job = self._jobs.get(sandbox_id)
+                settings = (
+                    job.settings
+                    if job is not None
+                    else BackupSettings.from_config(raw, self.config.get("backup", {}) or {})
+                )
+                local_id = self._resolve_local_image_id(sandbox_id, sandbox_cfg)
+                if not local_id:
+                    if not settings.enabled:
+                        rows[sandbox_id] = {
+                            "sandbox_id": sandbox_id,
+                            "enabled": False,
+                            "portable": False,
+                            "schedule": (
+                                f"{settings.daily_at_utc} UTC"
+                                if settings.daily_at_utc
+                                else f"every {settings.interval_hours} hours"
+                            ),
+                            "source_bytes": 0,
+                            "source_error": None,
+                            "warnings": [],
+                        }
+                        continue
+                    raise BackupError("no local image directory available")
+                source_dir = (self.images_dir / local_id).resolve()
+                destination = self._resolve_backup_root(settings.directory) / local_id
+                cached = self._size_cache.get(sandbox_id)
+                source_error: Optional[str]
+                if cached and now - cached[0] < 60:
+                    source_bytes, source_error = cached[1], cached[2]
+                else:
+                    try:
+                        source_bytes = self._directory_bytes(source_dir)
+                        source_error = None
+                    except OSError as error:
+                        try:
+                            source_bytes = self._directory_bytes_reader(source_dir)
+                            source_error = None
+                        except (OSError, subprocess.SubprocessError, ValueError) as reader_error:
+                            source_bytes = 0
+                            source_error = f"{error}; isolated reader: {reader_error}"
+                    self._size_cache[sandbox_id] = (now, source_bytes, source_error)
+                archives = [
+                    path for path in destination.glob(f"{local_id}-*.tar.gz")
+                    if path.is_file() and not path.name.startswith(".")
+                ] if destination.is_dir() else []
+                last_archive = max(archives, key=lambda path: path.stat().st_mtime_ns, default=None)
+                archive_bytes = sum(path.stat().st_size for path in archives)
+                probe = destination
+                while not probe.exists() and probe != probe.parent:
+                    probe = probe.parent
+                try:
+                    free_bytes: Optional[int] = shutil.disk_usage(probe).free
+                    free_error = None
+                except OSError as error:
+                    free_bytes = None
+                    free_error = str(error)
+                last_result = self._last_results.get(sandbox_id)
+                warnings = []
+                if (
+                    source_error is None
+                    and source_bytes > settings.warn_vm_data_gib * 1024**3
+                ):
+                    warnings.append("vm_too_large")
+                if settings.enabled and (
+                    free_bytes is None or free_bytes < settings.min_free_gib * 1024**3
+                ):
+                    warnings.append("backup_space_low")
+                if source_error is not None or free_error is not None:
+                    warnings.append("backup_measure_failed")
+                rows[sandbox_id] = {
+                    "sandbox_id": sandbox_id,
+                    "enabled": settings.enabled,
+                    "portable": settings.include_scripts_and_external_files,
+                    "schedule": (
+                        f"{settings.daily_at_utc} UTC"
+                        if settings.daily_at_utc
+                        else f"every {settings.interval_hours} hours"
+                    ),
+                    "destination": str(destination),
+                    "source_bytes": source_bytes if source_error is None else None,
+                    "source_error": source_error,
+                    "vm_size_threshold_bytes": settings.warn_vm_data_gib * 1024**3,
+                    "free_bytes": free_bytes,
+                    "free_error": free_error,
+                    "min_free_bytes": settings.min_free_gib * 1024**3,
+                    "last_archive": last_archive.name if last_archive else None,
+                    "last_archive_bytes": last_archive.stat().st_size if last_archive else 0,
+                    "total_archive_bytes": archive_bytes,
+                    "next_run": (
+                        datetime.fromtimestamp(
+                            time.time() + max(0.0, job.next_run - now), timezone.utc
+                        ).isoformat()
+                        if job
+                        else None
+                    ),
+                    "last_result": (
+                        {
+                            "success": last_result.success,
+                            "message": last_result.message,
+                            "archive_type": last_result.archive_type,
+                            "size_bytes": last_result.size_bytes,
+                            "duration_seconds": round(last_result.duration_seconds, 2),
+                        }
+                        if last_result
+                        else None
+                    ),
+                    "warnings": warnings,
+                }
+            except (BackupError, OSError, ValueError) as error:
+                rows[sandbox_id] = {
+                    "sandbox_id": sandbox_id,
+                    "enabled": bool(isinstance(raw, dict) and raw.get("enabled")),
+                    "warnings": ["backup_invalid"],
+                    "error": str(error),
+                }
+        return {"sandboxes": rows}
+
     def _ensure_within_backup_dir(self, path: Path, backup_dir: Path) -> None:
         """Raise BackupError when the path escapes the backup directory."""
         try:
@@ -484,8 +1107,6 @@ class BackupManager:
         cancel_event: Optional[threading.Event] = None,
     ) -> Optional[str]:
         """Run the pre-authorized helper that archives guest-owned files as root."""
-        if not self.backup_helper_path:
-            return None
         command = [
             "sudo",
             "-n",
@@ -567,7 +1188,7 @@ class BackupManager:
             )
 
         if not job.source_dir.is_dir():
-            return BackupResult(
+            result = BackupResult(
                 archive_type="",
                 archive_path=Path(),
                 snapshot_path=Path(),
@@ -576,6 +1197,8 @@ class BackupManager:
                 success=False,
                 message=f"source directory missing: {job.source_dir}",
             )
+            self._last_results[sandbox_id] = result
+            return result
 
         try:
             job.backup_dir.mkdir(parents=True, exist_ok=True)
@@ -589,8 +1212,40 @@ class BackupManager:
                 success=False,
                 message=f"could not create backup dir: {error}",
             )
+        space_error = self._free_space_error(job)
+        if space_error is not None:
+            result = BackupResult(
+                archive_type="portable" if job.settings.include_scripts_and_external_files else "",
+                archive_path=Path(),
+                snapshot_path=Path(),
+                size_bytes=0,
+                duration_seconds=0.0,
+                success=False,
+                message=space_error,
+            )
+            self._last_results[sandbox_id] = result
+            return result
 
-        if not self.backup_helper_path:
+        if job.settings.include_scripts_and_external_files:
+            operation_lock = getattr(type(self.sandbox_manager), "operation_lock", None)
+            if operation_lock is None:
+                result = self._run_portable_backup(
+                    job,
+                    current=now or datetime.now(timezone.utc),
+                    cancel_event=cancel_event,
+                )
+            else:
+                with operation_lock(self.sandbox_manager, job.sandbox_id):
+                    result = self._run_portable_backup(
+                        job,
+                        current=now or datetime.now(timezone.utc),
+                        cancel_event=cancel_event,
+                    )
+            self._last_results[sandbox_id] = result
+            return result
+
+        uses_helper = self._uses_root_helper(job)
+        if not uses_helper:
             recovery_error = self._recover_pending_direct_generation(job)
             if recovery_error is not None:
                 return BackupResult(
@@ -607,10 +1262,10 @@ class BackupManager:
 
         snapshot_path = (
             self.backup_state_root / job.local_image_id / f"{job.local_image_id}.snar"
-            if self.backup_helper_path
+            if uses_helper
             else job.backup_dir / f"{job.local_image_id}.snar"
         )
-        if not self.backup_helper_path:
+        if not uses_helper:
             self._ensure_within_backup_dir(snapshot_path, job.backup_dir)
 
         archive_type = self._decide_archive_type(job, now)
@@ -624,7 +1279,7 @@ class BackupManager:
         final_path = job.backup_dir / archive_basename
         self._ensure_within_backup_dir(final_path, job.backup_dir)
 
-        if self.backup_helper_path:
+        if uses_helper:
             started = time.monotonic()
             helper_error = self._run_root_backup_helper(
                 job.local_image_id,
@@ -860,9 +1515,9 @@ class BackupManager:
         output: archive type string
         """
         snapshot = job.backup_dir / f"{job.local_image_id}.snar"
-        if not self.backup_helper_path and not snapshot.exists():
+        if not self._uses_root_helper(job) and not snapshot.exists():
             return "full"
-        if self.backup_helper_path:
+        if self._uses_root_helper(job):
             marker = job.backup_dir / f".{job.local_image_id}.generation.json"
             try:
                 payload = json.loads(marker.read_text(encoding="utf-8"))
@@ -1010,13 +1665,17 @@ class BackupManager:
             if sleep_for is None:
                 sleep_for = 60.0
             try:
-                await asyncio.sleep(sleep_for)
+                await asyncio.wait_for(self._wake_event.wait(), timeout=sleep_for)
+                self._wake_event.clear()
+            except asyncio.TimeoutError:
+                pass
             except asyncio.CancelledError:
                 raise
 
     async def _run_and_reschedule(self, job: BackupJob, interval_seconds: float, now: float) -> None:
         """Run one backup and update the next-run timestamp."""
         result = await self.run_backup_async(job.sandbox_id)
+        self._last_results[job.sandbox_id] = result
         if result.success:
             logger.info(
                 "Backup ok: type=%s image=%s archive=%s size=%d duration=%.2fs",
@@ -1032,7 +1691,7 @@ class BackupManager:
                 job.local_image_id,
                 result.message or "unknown error",
             )
-        job.next_run = now + interval_seconds
+        job.next_run = self._next_run_after(job, now)
 
     def shutdown(self) -> None:
         """Clean up internal state on shutdown."""

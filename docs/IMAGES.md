@@ -24,9 +24,9 @@ Three identifiers are involved and they are **not** interchangeable:
 
 | Identifier | Where it is used | Example |
 |---|---|---|
-| **image id** | Directory name under `images/`. | `denis_obsidian_assistant` |
-| **image tag** | `sandboxes.items.<id>.image`. | `denis-obsidian-assistant:latest` |
-| **sandbox id** | `sandboxes.items.<id>` key, container name suffix. | `denis-obsidian-assistant` |
+| **image id** | Directory name under `images/`. | `example_local_image` |
+| **image tag** | `sandboxes.items.<id>.image`. | `example-local-image:latest` |
+| **sandbox id** | `sandboxes.items.<id>` key, container name suffix. | `example-local-image` |
 
 The **directory name** and the **tag** usually differ. `local_image_id` exists
 to break the tie explicitly; without it, sndbx derives the directory from the
@@ -129,7 +129,9 @@ manager retries up to 6 times with a 2-second delay.
   and the sandbox still starts. This keeps non-critical images working even
   if their hook breaks.
 - With a `runtime_contract`: the hook failure is **fatal** — the container is
-  removed (create) or stopped (start) and the operation fails.
+  stopped using `stop_grace_seconds` and the operation fails. A container
+  from a failed create is removed only after it has stopped successfully;
+  a pre-existing container is retained.
 
 ### 3.2 Context payload
 
@@ -137,8 +139,8 @@ manager retries up to 6 times with a 2-second delay.
 
 ```json
 {
-  "sandbox_id": "denis-obsidian-assistant",
-  "image_ref": "denis-obsidian-assistant:latest",
+  "sandbox_id": "example-local-image",
+  "image_ref": "example-local-image:latest",
   "resolved_mounts": [
     {
       "guest_path": "/home/clawvm",
@@ -189,8 +191,8 @@ Only `langvm` and `aibusiness` implement it.
 
 | Task | Pattern | Used by |
 |---|---|---|
-| Ownership repair | `find <home> -xdev … -exec chown <user>:<user> {} +`, pruning the read-only `.env` mount and external mounts. | all packaged images |
-| SSH setup | Write `authorized_keys` (mode 0600), generate an ed25519 host key into `/run/sshd`, write a derived `sshd_config`, validate with `sshd -t`, start if not running. | all packaged images |
+| Ownership repair | Some hooks traverse the home, pruning external mounts. Portable VM hooks may instead avoid startup traversal of persistent data. | image-specific |
+| SSH setup | Install keys, validate sshd configuration and start the daemon if needed. Portable hooks can use root-owned `/run/sshd` keys without rewriting the mounted home. | image-specific |
 
 `host_prepare_helper_id` is host authority, not image authority. It is the
 exact ID of a root-owned, non-writable helper installed below
@@ -298,15 +300,14 @@ images/<id>/data/  →  <guest home path>
 | `default_sandbox_1` | `/root` | No `data/`; uses the root `shared/` tree. |
 | `mcp_toolbox_1` | `/root` | No `data/`; uses the root `shared/` tree. |
 | `clawvm` | `/home/clawvm` | The complete home of the `clawvm` user (UID 1000). |
-| `denis_obsidian_assistant` | `/home/clawvm` | Same, but UID/GID 1002 and two extra external mounts. |
 | `langvm` | `/var/lib/langvm` | Portable runtime root; also available as a Docker-managed volume in Compose mode. |
 | `aibusiness` | `/var/lib/langvm` | Same layout as `langvm`. |
 | `open-webui` | `/app/backend/data` | The application home (`webui.db`, `vector_db`, `uploads`, `cache`). |
 | `paperclip` | `/paperclip` | `PAPERCLIP_HOME` (`instances/default`, `config`, `db`, `workspaces`, `secrets`). |
 
 Additional mounts follow the same pattern: a `.env` file mounted read-only at
-`<home>/.env`, and — for the Obsidian fork — the host's Obsidian vault and
-`Agents_shared` mounted into the workspace.
+`<home>/.env` and any optional external workspace mounts declared by that
+image.
 
 **Ownership.** The guest user inside the image is remapped at container start
 to match the host directory owner (via `usermod`/`groupmod` in the Dockerfile
@@ -323,7 +324,6 @@ repeating the expensive `chown` on every start.
 | `default_sandbox_1` | `default_sandbox_1` | `ubuntu:22.04` | `root` | `sandbox-1`, `default-sandbox-1` |
 | `mcp_toolbox_1` | `mcp_toolbox_1` | `ubuntu:22.04` + Node 20 | `root` | `mcp-toolbox-1` |
 | `clawvm` | `clawvm:latest` | `node:24-bookworm` | `clawvm` (1000) | `clawvm` |
-| `denis_obsidian_assistant` | `denis-obsidian-assistant:latest` | `node:24-bookworm` | `clawvm` (1002) | `denis-obsidian-assistant` |
 | `langvm` | `langvm:latest` | `postgres:16` | `root` | `langvm` |
 | `aibusiness` | `aibusiness:latest` | `postgres:16` | `root` | `aibusiness` |
 | `open-webui` | `open-webui:latest` | `ghcr.io/open-webui/open-webui:main` | `openwebui` | `open-webui` |
@@ -387,17 +387,12 @@ This is the image to copy when creating a new minimal sandbox image.
 - OpenClaw itself is **not** baked into the image; it is installed inside the
   VM by its own installer and lives under `data/.openclaw/`.
 
-### 6.6 `denis_obsidian_assistant` — the ClawVM fork
+### 6.6 User-supplied optional images
 
-- Byte-for-byte the same Dockerfile and package set as `clawvm`, except the
-  user is remapped to **UID/GID 1002:1002** to match the host operator.
-- Two extra external mounts: the host Obsidian vault and `Agents_shared` are
-  mounted read-write into the guest workspace. These are **not** included in
-  the image backup.
-- `virtiofs_profile: "posix-acl-compat"`, `stop_grace_seconds: 360`,
-  `backup: {enabled: true, interval_hours: 24, full_every: 7}`.
-- The Git remote still points at the `clawvm` upstream; the working tree has
-  local, uncommitted customizations that must not be committed or pushed.
+Optional image repositories may declare their own users, external mounts,
+hooks and backup policies. They are outside the root Git distribution; their
+names, local paths, persistent data and host-specific configuration stay
+unversioned.
 
 ### 6.7 `langvm` and `aibusiness` — LangChain/LangGraph runtimes
 

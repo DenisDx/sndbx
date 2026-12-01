@@ -39,6 +39,26 @@
         read_only: true,
       },
 
+      backup: {
+        type: "object",
+        description: "Default backup policy inherited by sandboxes",
+        apply: "live",
+        children: {
+          directory: { type: "string", description: "Backup root directory" },
+          interval_hours: { type: "int", description: "Hours between backups", minimum: 1 },
+          daily_at_utc: { type: "string", description: "Daily UTC schedule as HH:MM" },
+          full_every: { type: "int", description: "Create a full archive every N runs", minimum: 1 },
+          min_free_gib: { type: "int", description: "Required free destination GiB", minimum: 0 },
+          warn_vm_data_gib: { type: "int", description: "Persistent VM data warning threshold in GiB", minimum: 0 },
+          retention_count: { type: "int", description: "Published portable archives to retain", minimum: 1 },
+          include_scripts_and_external_files: {
+            type: "bool",
+            description: "Create a self-contained portable backup including the image and external files",
+          },
+          script: { type: "string", description: "Image-relative portable backup writer" },
+        },
+      },
+
       logging: {
         type: "object",
         description: "Centralized logging",

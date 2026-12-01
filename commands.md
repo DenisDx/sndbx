@@ -27,7 +27,7 @@ Kata 4.1.0 ships the Rust `runtime-rs` implementation, not the older
 `/opt/kata-acl/runtime-rs/bin/containerd-shim-kata-v2` and an isolated config
 at `/etc/kata-containers/runtime-rs/configuration-acl.toml`. The existing
 `kata` runtime and active sandboxes remain unchanged. The active
-`sndbx-denis-obsidian-assistant` container still uses `kata`, not `kata-acl`.
+Existing `sndbx-*` containers continue to use `kata`, not `kata-acl`.
 
 Installation validation completed:
 
@@ -49,7 +49,7 @@ kata_acl_install=PASS
 Run this exact command from the sndbx checkout:
 
 ```bash
-cd /home/denis/sndbx
+cd "$SNDBX_ROOT"
 sudo bash ./install_kata_acl.sh
 ```
 
@@ -174,7 +174,7 @@ Before removal, delete every disposable container created with `--runtime
 kata-acl`. The remover refuses to continue while such a container exists.
 
 ```bash
-cd /home/denis/sndbx
+cd "$SNDBX_ROOT"
 sudo bash ./uninstall_kata_acl.sh
 ```
 

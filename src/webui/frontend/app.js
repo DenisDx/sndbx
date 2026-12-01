@@ -17,6 +17,7 @@ let monitorTimer = null;
 let monitorInFlight = false;
 let monitorData = {};
 let monitorHost = null;
+let backupStatus = {};
 const monitoredSandboxIds = new Set();
 const monitorBlockWidths = new Map();
 const monitorDetailHeights = new Map();
@@ -350,10 +351,23 @@ function renderContainers(containers) {
 
   containers.forEach((c) => {
     const sandboxId = c.sandbox_id || "";
+    const backup = backupStatus[sandboxId] || {};
+    const backupSummary = backup.error
+      ? `Backup: ${backup.error}`
+      : backup.enabled
+        ? `${backup.portable ? "Portable" : "Incremental"} · ${backup.schedule || "scheduled"} · last ${formatBytes(backup.last_archive_bytes)} · ${formatBytes(backup.total_archive_bytes)} stored`
+        : "Backup: off";
     const tr = document.createElement("tr");
     tr.dataset.containerRow = sandboxId;
     tr.innerHTML = `
-      <td class="sandbox-cell">${escapeHtml(sandboxId)}</td>
+      <td class="sandbox-cell">
+        ${escapeHtml(sandboxId)}
+        <label class="backup-control">
+          <input type="checkbox" data-backup-toggle="${escapeHtml(sandboxId)}" ${backup.enabled ? "checked" : ""}>
+          Backup
+        </label>
+        <div class="backup-summary">${escapeHtml(backupSummary)}</div>
+      </td>
       <td class="cell-nowrap">${monitorSwitch(sandboxId, monitoredSandboxIds.has(sandboxId))}</td>
       <td class="cell-nowrap">${autoStartButton(sandboxId, !!c.run_at_startup)}</td>
       <td class="status-cell">${escapeHtml(c.status || "")}</td>
@@ -370,6 +384,65 @@ function renderContainers(containers) {
   });
   updateMonitorPanelState();
   renderMonitorDetails();
+  body.querySelectorAll("[data-backup-toggle]").forEach((input) => {
+    input.addEventListener("change", () => toggleBackup(input.dataset.backupToggle, input.checked));
+  });
+}
+
+async function toggleBackup(sandboxId, enabled) {
+  const response = await apiPost(`/api/backups/${encodeURIComponent(sandboxId)}/enabled`, { enabled });
+  if (!response.ok) {
+    setDashMessage(response.data && response.data.detail || "Could not change backup setting", false);
+    await loadDashboard();
+    return;
+  }
+  setDashMessage(`Backup ${enabled ? "enabled" : "disabled"} for ${sandboxId}`, true);
+  await loadDashboard();
+}
+window.toggleBackup = toggleBackup;
+
+function renderBackupAlerts(payload) {
+  backupStatus = payload && payload.sandboxes || {};
+  const target = $("backup-alerts");
+  if (!target) return;
+  const alerts = [];
+  Object.values(backupStatus).forEach((row) => {
+    const id = row.sandbox_id || "unknown";
+    if ((row.warnings || []).includes("vm_too_large")) {
+      alerts.push(`<div class="backup-alert">
+        <strong>${escapeHtml(id)} is too large</strong>:
+        ${formatBytes(row.source_bytes)} exceeds ${formatBytes(row.vm_size_threshold_bytes)}.
+      </div>`);
+    }
+    if ((row.warnings || []).includes("backup_space_low")) {
+      const freeSpace = row.free_bytes == null ? "unavailable" : formatBytes(row.free_bytes);
+      alerts.push(`<div class="backup-alert bad">
+        <strong>Backup blocked for ${escapeHtml(id)}</strong>:
+        ${freeSpace} free at ${escapeHtml(row.destination || "")};
+        ${formatBytes(row.min_free_bytes)} required.
+      </div>`);
+    }
+    if ((row.warnings || []).includes("backup_invalid") || row.error) {
+      alerts.push(`<div class="backup-alert bad">
+        <strong>Backup configuration error for ${escapeHtml(id)}</strong>:
+        ${escapeHtml(row.error || "invalid policy")}
+      </div>`);
+    }
+    if ((row.warnings || []).includes("backup_measure_failed") && !row.error) {
+      alerts.push(`<div class="backup-alert bad">
+        <strong>Backup measurement unavailable for ${escapeHtml(id)}</strong>:
+        ${escapeHtml(row.source_error || row.free_error || "unknown error")}
+      </div>`);
+    }
+    if (row.last_result && !row.last_result.success) {
+      alerts.push(`<div class="backup-alert bad">
+        <strong>Last backup failed for ${escapeHtml(id)}</strong>:
+        ${escapeHtml(row.last_result.message || "unknown error")}
+      </div>`);
+    }
+  });
+  target.innerHTML = alerts.join("");
+  target.classList.toggle("active", alerts.length > 0);
 }
 
 function toggleMonitor(sandboxId) {
@@ -1010,6 +1083,7 @@ async function loadDashboard() {
     suppressAutoLogout = true;
     setServiceIndicator("Restarting...", "neutral");
     setRestartBanner(true, "Service is restarting. Waiting for online state...");
+    renderBackupAlerts(data.backups);
     renderHealth(data.health || {});
     renderContainers(data.containers || []);
     renderImages(data.images || []);
@@ -1024,6 +1098,7 @@ async function loadDashboard() {
   setRestartBanner(false);
 
   setServiceIndicator("Online", "ok");
+  renderBackupAlerts(data.backups);
   renderHealth(data.health || {});
   renderContainers(data.containers || []);
   renderImages(data.images || []);

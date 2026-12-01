@@ -237,6 +237,27 @@ class SettingsHttpTests(unittest.TestCase):
         )
         self.assertEqual(status, 428, body)
 
+    def test_backup_checkbox_preserves_schedule_and_wakes_manager(self) -> None:
+        """Write one live enable bit without erasing the VM's schedule."""
+        backup = Mock()
+        self.server.backup_manager = backup
+        payload = json.dumps({"enabled": True}).encode()
+        status, _, body = run(asgi_call(
+            self.app,
+            "POST",
+            "/api/backups/demo/enabled",
+            {**self.cookie, "content-type": "application/json"},
+            payload,
+        ))
+        self.assertEqual(status, 200, body)
+        self.assertTrue(self.runtime.config["sandboxes"]["items"]["demo"]["backup"]["enabled"])
+        self.assertEqual(
+            self.runtime.config["sandboxes"]["items"]["demo"]["backup"]["interval_hours"],
+            24,
+        )
+        backup.reconfigure.assert_called_once_with()
+        backup.notify_config_changed.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

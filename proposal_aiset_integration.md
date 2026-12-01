@@ -198,7 +198,7 @@ a mergeable template:
 | `images/langvm/config.sndbx.json5` | `langvm` | valid template |
 | `images/aibusiness/config.sndbx.json5` | `langvm` | **stale copy of langvm; does not describe `aibusiness`** |
 | `images/clawvm/config.sndbx.json5` | `clawvm` | valid template |
-| `images/denis_obsidian_assistant/config.sndbx.json5` | `denis-obsidian-assistant` | valid template |
+| `images/example_local_image/config.sndbx.json5` | `example-local-image` | valid template |
 | `images/open-webui/config.sndbx.json5` | `open-webui` | valid template |
 | `images/paperclip/config.sndbx.json5` | `paperclip` | valid template |
 | `images/default_sandbox_1/` | `sandbox-1`, `default-sandbox-1` | **no template** |
@@ -296,7 +296,7 @@ The overlay files:
 | `images/langvm/sndbx.overlay.json5` | `langvm` | rename + reconcile existing template |
 | `images/aibusiness/sndbx.overlay.json5` | `aibusiness` | generated from current root; the stale template is not used |
 | `images/clawvm/sndbx.overlay.json5` | `clawvm` | rename + reconcile |
-| `images/denis_obsidian_assistant/sndbx.overlay.json5` | `denis-obsidian-assistant` | rename + reconcile |
+| `images/example_local_image/sndbx.overlay.json5` | `example-local-image` | rename + reconcile |
 | `images/open-webui/sndbx.overlay.json5` | `open-webui` | rename + reconcile |
 | `images/paperclip/sndbx.overlay.json5` | `paperclip` | rename + reconcile |
 
@@ -1161,7 +1161,7 @@ Every phase is separately revertable and ends with the existing suite green.
       `config.json5.pre-overlay.bak` backup. The runtime never does this edit.
 - [ ] A key left in the root is an override and wins over the overlay. Removing
       it from the root is how the VM takes ownership of that key.
-- [ ] Waves: langvm; then aibusiness/clawvm/denis-obsidian-assistant/
+- [ ] Waves: langvm; then aibusiness/clawvm/example-local-image/
       open-webui/paperclip; then default_sandbox_1 (two ids) and mcp_toolbox_1.
 - [ ] Run the parity test after every wave; a non-zero diff blocks the wave.
 - [ ] Keep `config.json5` backups (`.back` chain and a manual
@@ -1255,7 +1255,7 @@ Do not rewrite historical proposal text as if it had always used the new name.
 | `images/langvm/sndbx.overlay.json5` | renamed + reconciled |
 | `images/aibusiness/sndbx.overlay.json5` | new from root (not the stale template) |
 | `images/clawvm/sndbx.overlay.json5` | renamed + reconciled |
-| `images/denis_obsidian_assistant/sndbx.overlay.json5` | renamed + reconciled |
+| `images/example_local_image/sndbx.overlay.json5` | renamed + reconciled |
 | `images/open-webui/sndbx.overlay.json5` | renamed + reconciled |
 | `images/paperclip/sndbx.overlay.json5` | renamed + reconciled |
 | image `.dockerignore` files | ignore the host-only overlay |
@@ -1460,7 +1460,7 @@ The phase 1 gate compares this table with the files on disk:
 | `images/langvm/sndbx.overlay.json5` | `langvm` | `sandboxes`, optional `envids` |
 | `images/aibusiness/sndbx.overlay.json5` | `aibusiness` | `sandboxes` |
 | `images/clawvm/sndbx.overlay.json5` | `clawvm` | `sandboxes`, optional `envids` |
-| `images/denis_obsidian_assistant/sndbx.overlay.json5` | `denis-obsidian-assistant` | `sandboxes`, optional `envids` |
+| `images/example_local_image/sndbx.overlay.json5` | `example-local-image` | `sandboxes`, optional `envids` |
 | `images/open-webui/sndbx.overlay.json5` | `open-webui` | `sandboxes`, optional `envids` |
 | `images/paperclip/sndbx.overlay.json5` | `paperclip` | `sandboxes`, optional `envids` |
 

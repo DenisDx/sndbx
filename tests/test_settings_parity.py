@@ -89,14 +89,14 @@ def reference_config(root: Path) -> dict:
 
 
 def root_is_trimmed(root: Path) -> bool:
-    """True when every sandbox entry is only {run_at_startup}."""
+    """True when sandbox entries contain only root-owned startup/backup overrides."""
     document = Document((root / "config.json5").read_text(encoding="utf-8"))
     stored = document.stored_value(document.root)
     sandboxes = stored.get("sandboxes", {}).get("items", {}) if isinstance(stored, dict) else {}
     if not isinstance(sandboxes, dict) or not sandboxes:
         return False
     return all(
-        isinstance(sandbox, dict) and set(sandbox) <= {"run_at_startup"}
+        isinstance(sandbox, dict) and set(sandbox) <= {"run_at_startup", "backup"}
         for sandbox in sandboxes.values()
     )
 

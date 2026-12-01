@@ -33,7 +33,7 @@ else:
         print(candidates[0])
 PY
 )
-image=${SNDBX_SMOKE_IMAGE:-denis-obsidian-assistant:latest}
+image=${SNDBX_SMOKE_IMAGE:-default_sandbox_1}
 archive_url=https://github.com/kata-containers/kata-containers/releases/download/4.1.0/kata-static-4.1.0-amd64.tar.zst
 archive_sha256=3dc6b69c4acb787b967b04b64599a20d02a8beb1a8eaab3084110df9d0b08c96
 stage=$(mktemp -d /var/tmp/sndbx-kata-acl-canary-XXXXXX)

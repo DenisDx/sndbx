@@ -93,12 +93,14 @@ class SNDBXApp:
             await asyncio.to_thread(self._start_startup_sandboxes)
 
             self._init_mcp_server()
+            self._init_backup_manager()
 
             self.webui_server = WebUIServer(
                 root_dir=self.root_dir,
                 config=self.config,
                 sandbox_manager=self.sandbox_manager,
                 settings=self.settings_runtime,
+                backup_manager=self.backup_manager,
             )
             self.logger.info("Web UI server initialized")
 
@@ -109,7 +111,6 @@ class SNDBXApp:
                 asyncio.create_task(self.webui_server.started_event.wait()),
             }
             await self._wait_for_listeners(mcp_task, webui_task, readiness)
-            self._init_backup_manager()
             self._start_log_wiper()
             self.logger.info("Service startup completed")
 
@@ -252,6 +253,11 @@ class SNDBXApp:
             self.sandbox_manager,
             tar_binary=tar_binary,
             backup_helper_path="/usr/local/libexec/sndbx-backup-helper",
+            config_provider=lambda: (
+                self.settings_runtime.config
+                if self.settings_runtime is not None
+                else self.config or {}
+            ),
         )
         try:
             self.backup_manager.reconfigure()
@@ -260,18 +266,22 @@ class SNDBXApp:
             self.backup_manager = None
             return
         enabled = self.backup_manager.list_enabled_jobs()
-        if not enabled:
-            self.logger.info("Backup scheduler: no enabled backup jobs in config")
-            self.backup_manager.shutdown()
-            self.backup_manager = None
-            return
+        if self.settings_runtime is not None:
+            self.settings_runtime.on_config_changed(self.backup_manager.notify_config_changed)
         for job in enabled:
+            schedule = (
+                f"daily_at_utc={job.settings.daily_at_utc}"
+                if job.settings.daily_at_utc
+                else f"interval_hours={job.settings.interval_hours}"
+            )
             self.logger.info(
-                "Backup scheduler: job ready image=%s interval_hours=%d full_every=%d",
+                "Backup scheduler: job ready image=%s %s full_every=%d",
                 job.local_image_id,
-                job.settings.interval_hours,
+                schedule,
                 job.settings.full_every,
             )
+        if not enabled:
+            self.logger.info("Backup scheduler: no enabled backup jobs in config")
         self.backup_task = asyncio.create_task(
             self.backup_manager.run_loop(), name="sndbx-backup-scheduler"
         )

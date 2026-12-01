@@ -482,11 +482,19 @@ class MCPToolsRequest(BaseModel):
 class WebUIServer:
     """Web UI server wrapper around FastAPI/uvicorn."""
 
-    def __init__(self, root_dir: Path, config: Dict[str, Any], sandbox_manager: Any, settings: Any = None):
+    def __init__(
+        self,
+        root_dir: Path,
+        config: Dict[str, Any],
+        sandbox_manager: Any,
+        settings: Any = None,
+        backup_manager: Any = None,
+    ):
         self.root_dir = Path(root_dir)
         self.config = config
         self.sandbox_manager = sandbox_manager
         self.settings = settings
+        self.backup_manager = backup_manager
 
         webui_cfg = config.get("webui", {})
         self.host = str(webui_cfg.get("bind", "127.0.0.1"))
@@ -1034,9 +1042,53 @@ class WebUIServer:
                 "health": health,
                 "containers": containers,
                 "images": images,
+                "backups": (
+                    await asyncio.to_thread(self.backup_manager.status)
+                    if self.backup_manager is not None
+                    else {"sandboxes": {}}
+                ),
                 "session": {
                     "login": session.get("login", ""),
                 },
+            }
+
+        @app.post("/api/backups/{sandbox_id}/enabled")
+        async def backup_enabled(
+            sandbox_id: str,
+            request: Request,
+            session: Dict[str, Any] = Depends(require_admin),
+        ):
+            if self.settings is None:
+                raise HTTPException(status_code=503, detail="Settings runtime unavailable")
+            body = await request.json()
+            enabled = body.get("enabled")
+            if not isinstance(enabled, bool):
+                raise HTTPException(status_code=400, detail="enabled must be a boolean")
+            if sandbox_id not in self.config.get("sandboxes", {}).get("items", {}):
+                raise HTTPException(status_code=404, detail="Unknown sandbox")
+            from settings.principals import principal_from_session
+            self.settings.apply_backup_enabled(
+                sandbox_id, enabled, principal_from_session(session)
+            )
+            if self.backup_manager is not None:
+                self.backup_manager.reconfigure()
+                self.backup_manager.notify_config_changed()
+            return {"ok": True, "sandbox_id": sandbox_id, "enabled": enabled}
+
+        @app.post("/api/backups/{sandbox_id}/run")
+        async def backup_run(
+            sandbox_id: str,
+            session: Dict[str, Any] = Depends(require_admin),
+        ):
+            if self.backup_manager is None:
+                raise HTTPException(status_code=503, detail="Backup scheduler unavailable")
+            result = await self.backup_manager.run_backup_async(sandbox_id)
+            return {
+                "ok": result.success,
+                "archive_type": result.archive_type,
+                "archive": result.archive_path.name,
+                "size_bytes": result.size_bytes,
+                "message": result.message,
             }
 
         @app.get("/api/monitor")

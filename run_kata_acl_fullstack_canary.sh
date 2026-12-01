@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 runtime_name=kata-acl
-image=denis-obsidian-assistant:latest
+image=${SNDBX_SMOKE_IMAGE:-default_sandbox_1}
 test_share=$(mktemp -d /tmp/sndbx-kata-acl-fullstack-share-XXXXXX)
 container=sndbx-kata-acl-fullstack-canary-$(openssl rand -hex 6)
 failed_command=
